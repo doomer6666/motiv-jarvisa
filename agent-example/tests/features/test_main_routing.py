@@ -113,7 +113,7 @@ def test_refund_request_is_never_handled_as_ordinary_charges(profiles, message):
     ('subscription_fee_date', '9000000008', 'card', 'Тариф, баланс и остатки'),
     ('data_limit', '9000000008', 'card', 'Тариф, баланс и остатки'),
     ('dispute_charge', '9000000011', 'card', 'Списания по платным услугам'),
-    ('no_signal', '9000000008', 'handoff', 'Не удалось подготовить проверенный ответ'),
+    ('no_signal', '9000000008', 'message', 'авиарежим'),
     ('payment_not_received', '9000000008', 'message', 'История платежей'),
     ('block_or_unblock_number', '9000000008', 'handoff', 'требует проверки оператором'),
     ('change_tariff', '9000000008', 'handoff', 'Для смены тарифа нужен оператор'),
@@ -165,8 +165,8 @@ def test_contextual_roaming_question_searches_country_with_history(profiles):
                {'role': 'assistant', 'content': 'Уточните страну.'}]
     events = collect(service, 'А в Турции?', history)
     classifier.classify.assert_not_awaited()
-    repo.kb_search.assert_awaited_once_with('роуминг А в Турции?')
-    assert events[-1]['type'] == 'handoff'  # нет статьи в моковой базе знаний
+    repo.kb_search.assert_awaited_once_with('роуминг турции')
+    assert events[-1]['buttons'][0]['label'] == 'Условия роуминга МОТИВа'
 
 
 @pytest.mark.parametrize('intent', ['roaming', 'modem_settings'])
@@ -175,7 +175,7 @@ def test_reference_intents_search_knowledge_instead_of_internet_diagnosis(profil
     service, repo, _, _ = setup_service(profiles['9000000003'], result)
     events = collect(service, 'Нужна справка по связи в поездке')
     repo.kb_search.assert_awaited_once()
-    assert events[-1]['type'] == 'handoff'  # статьи нет, денежная диагностика не запускается
+    assert events[-1]['type'] == 'message'  # при отсутствии статьи остаёмся в чате
     assert all('193,01' not in event.get('text', '') for event in events)
 
 
@@ -267,19 +267,17 @@ def test_signal_and_tariff_questions_use_verified_kb_only(profiles, intent, mess
     assert events[-1] == {'type': 'message', 'text': fact}
     repo.profile.assert_awaited_once()
     repo.kb_search.assert_awaited_once_with(prefix + message)
-    if intent == 'change_tariff':
-        classifier.classify.assert_not_awaited()
-    else:
-        classifier.classify.assert_awaited_once()
+    classifier.classify.assert_not_awaited()
     model.complete_json.assert_awaited_once()
 
 
 @pytest.mark.parametrize('intent', ['no_signal', 'modem_settings'])
-def test_signal_and_tariff_fallback_to_handoff_when_no_article(profiles, intent):
+def test_signal_and_modem_use_guidance_when_no_article(profiles, intent):
     classification = {'topic': 'on_topic', 'intent': intent, 'confidence': 0.9}
     service, repo, model, _ = setup_service(profiles['9000000008'], classification)
     events = collect(service, 'Помогите с услугами Мотива')
-    assert events[-1]['type'] == 'handoff'
+    assert events[-1]['type'] == 'message'
+    assert all(event['type'] != 'handoff' for event in events)
     repo.kb_search.assert_awaited_once()
     model.complete_json.assert_not_awaited()
 
@@ -331,7 +329,7 @@ def test_mixed_charge_question_survives_wrong_topic(profiles):
     ('9000000004', 'message', 'Пакет интернета исчерпан'),
     ('9000000003', 'message', 'Абонентская плата не списана'),
     ('9000000010', 'message', 'период охлаждения'),
-    ('9000000008', 'card', 'Тариф, баланс и остатки'),
+    ('9000000008', 'message', 'осталось 4,5 ГБ'),
 ])
 def test_exhaustion_reads_profile_and_obeys_priority(profiles, number, event_type, expected):
     service, _, _, _ = setup_service(profiles[number], {'topic': 'unclear'})
@@ -359,7 +357,7 @@ def test_scoped_roaming_followup_uses_country_and_prior_service(profiles):
     assert 'Грузии' not in repo.kb_search.await_args.args[0]
     repo.kb_search.return_value = {'results': kb['results'][:1]}
     event = collect(service, 'А в Турции?', history)[-1]
-    assert event['type'] == 'handoff' and 'Турции' in event['question']
+    assert event['buttons'][0]['label'] == 'Условия роуминга МОТИВа' and event['type'] == 'message'
     model.complete_json.assert_awaited_once()
 
 
@@ -374,7 +372,7 @@ def test_clarification_buttons_continue_to_relevant_search(profiles, entry, sele
     prompt = collect(service, entry)[-1]
     message = prompt['buttons'][selection]['text']
     history = [{'role': 'user', 'content': entry}, {'role': 'assistant', 'content': prompt['text']}]
-    assert collect(service, message, history)[-1]['type'] == 'handoff'  # справки в фиктивной БЗ нет
+    assert collect(service, message, history)[-1]['type'] == 'message'
     assert keyword in repo.kb_search.await_args.args[0]
 
 
@@ -383,7 +381,7 @@ def test_country_answer_after_roaming_prompt_and_switch_of_topic(profiles):
     prompt = collect(service, 'Роуминг')[-1]
     history = [{'role': 'user', 'content': 'Роуминг'}, {'role': 'assistant', 'content': prompt['text']}]
     event = collect(service, 'турция', history)[-1]
-    assert 'Уточните, пожалуйста' in event['text']  # фиктивная БЗ не нашла страну
+    assert 'Не удалось подтвердить условия' in event['text']  # фиктивная БЗ не нашла страну
     repo.kb_search.assert_awaited_once_with('роуминг турция')
     event = collect(service, 'Какая в Турции погода?', history)[-1]
     assert event['type'] == 'message' and 'помогаю с услугами' in event['text']
@@ -454,3 +452,98 @@ def test_manual_payment_review_is_handed_to_operator(profiles, message):
     assert event['type'] == 'handoff' and event['intent'] == 'payment_not_received'
     assert event['question'] == message
     repo.kb_search.assert_not_awaited()
+
+
+@pytest.mark.parametrize('message', [
+    'Не работает связь', 'Мобильная связь не работает', 'Почему нет связи?',
+    'Пропала сеть', 'Нет мобильной сети', 'У меня пропала сотовая связь',
+])
+def test_signal_paraphrases_ask_the_same_question(profiles, message):
+    service, repo, _, classifier = setup_service(profiles['9000000008'], {'topic': 'off_topic'})
+    expected = collect(service, 'Нет связи')[-1]
+    assert collect(service, message)[-1] == expected
+    classifier.classify.assert_not_awaited()
+    repo.profile.assert_not_awaited()
+    repo.kb_search.assert_not_awaited()
+
+
+@pytest.mark.parametrize('message', [
+    'Лагает интернет', 'инет лагает', 'интернет тормозит', 'тупит мобильный интернет',
+    'Медленный интернет', 'Долго грузится мобильный интернет',
+])
+def test_slow_internet_paraphrases_run_profile_diagnostics(profiles, message):
+    result = {'topic': 'on_topic', 'intent': None, 'confidence': .95}
+    service, repo, _, classifier = setup_service(profiles['9000000003'], result)
+    events = collect(service, message)
+    assert events[-1]['type'] == 'message' and '193,01 ₽' in events[-1]['text']
+    assert all(event['type'] != 'handoff' for event in events)
+    repo.profile.assert_awaited_once()
+    repo.kb_search.assert_not_awaited()
+    classifier.classify.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('place', 'query_place'), [
+    ('Турция', 'турция'), ('А в Казахстане?', 'казахстане'),
+    ('Южная Корея', 'южная корея'), ('ОАЭ', 'оаэ'), ('Turkey', 'turkey'),
+])
+def test_roaming_keeps_country_in_context_without_matching_article(profiles, place, query_place):
+    kb = {'results': [{'title': 'Роуминг в Грузии', 'text': 'Данные о другой стране.'}]}
+    service, repo, model, _ = setup_service(profiles['9000000008'], kb=kb)
+    ask = collect(service, 'Роуминг')[-1]
+    events = collect(service, place, [{'role': 'user', 'content': 'Роуминг'},
+                                      {'role': 'assistant', 'content': ask['text']}])
+    assert all(event['type'] != 'handoff' for event in events)
+    assert 'Не удалось подтвердить условия' in events[-1]['text']
+    assert events[-1]['buttons'][0]['kind'] == 'link'
+    repo.kb_search.assert_awaited_once_with(f'роуминг {query_place}')
+    model.complete_json.assert_not_awaited()
+
+
+@pytest.mark.parametrize('failure', ['unrelated_article', 'timeout', 'invalid_answer', 'empty'])
+def test_tethering_button_has_instruction_even_when_kb_or_model_fails(profiles, failure):
+    from src.app.lib.stand_client import StandError
+
+    article = {'title': 'Раздача интернета', 'text': 'Точка доступа включается на телефоне.'}
+    service, repo, model, _ = setup_service(
+        profiles['9000000008'], kb={'results': [article]} if failure == 'invalid_answer' else {},
+    )
+    if failure == 'unrelated_article':
+        repo.kb_search.return_value = {'results': [{'title': 'Детализация', 'text': 'История операций.'}]}
+    elif failure == 'timeout':
+        repo.kb_search.side_effect = StandError('Стенд временно недоступен.')
+    elif failure == 'invalid_answer':
+        model.complete_json.side_effect = LLMError('Проверка ответа не пройдена')
+
+    ask = collect(service, 'Режим модема')[-1]
+    history = [{'role': 'user', 'content': 'Режим модема'}, {'role': 'assistant', 'content': ask['text']}]
+    choice = ask['buttons'][0]['text']
+    events = collect(service, choice, history)
+    assert all(event['type'] != 'handoff' for event in events)
+    assert 'Android' in events[-1]['text'] and 'iPhone' in events[-1]['text']
+    assert all(button['kind'] == 'link' for button in events[-1]['buttons'])
+    if failure != 'invalid_answer':
+        model.complete_json.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('question', 'fragment'), [
+    ('исчерпан пакет', '22,8 ГБ'), ('Кончились гигабайты', '22,8 ГБ'),
+    ('Пакет минут закончился', '120 мин'), ('Закончились SMS', '7 SMS'),
+])
+def test_package_exhaustion_reply_reads_requested_resource(profiles, question, fragment):
+    profile = profiles['9000000008']
+    profile['billing']['resourcePack'][0]['volume'] = '22.8'
+    service, _, _, _ = setup_service(profile, {'topic': 'unclear'})
+    event = collect(service, question)[-1]
+    assert event['type'] == 'message' and fragment in event['text']
+    if 'ГБ' in fragment:
+        assert event['buttons'][0]['label'] == 'Проверить интернет'
+
+
+def test_new_signal_question_after_apn_does_not_handoff(profiles):
+    service, repo, _, _ = setup_service(profiles['9000000008'])
+    history = [{'role': 'user', 'content': 'Не работает интернет'},
+               {'role': 'assistant', 'content': 'Проверьте настройки точки доступа APN.'}]
+    events = collect(service, 'Не работает связь', history)
+    assert events[-1]['type'] == 'message' and 'Что показывает телефон?' in events[-1]['text']
+    assert all(event['type'] != 'handoff' for event in events)
+    repo.profile.assert_not_awaited()

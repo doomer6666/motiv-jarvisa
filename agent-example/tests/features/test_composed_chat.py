@@ -81,5 +81,6 @@ def test_full_general_flow_rejects_mocked_model_hallucination(profiles):
     assert [request.url.path for request in stand_calls] == ['/profile', '/kb/search']
     assert all(request.headers['Authorization'] == 'Bearer unchanged' for request in stand_calls)
     assert len(model_calls) == 3  # классификация и две попытки безопасной формулировки
-    assert events(response)[-1]['type'] == 'handoff'
+    assert events(response)[-1]['buttons'][0]['label'] == 'Условия роуминга МОТИВа'
+    assert all(event['type'] != 'handoff' for event in events(response))
     assert '318 ₽' not in response.text

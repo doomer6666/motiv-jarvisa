@@ -5,7 +5,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 
-from src.app.features.account.cards import tariff_card
+from src.app.features.account.cards import package_status_event, tariff_card
 from src.app.features.account.service import charges_event, payment_status_event
 from src.app.features.account.service_actions import service_action_event
 from src.app.features.internet.service import diagnose_internet
@@ -18,6 +18,7 @@ from src.app.shared.guard import (
 from .classifier import IntentClassifier
 from .intents import classify, mistaken_payment, wants_dispute, wants_refund
 from .phrasing import phrase
+from .reference import reference_fallback
 from .repository import SubscriberRepository
 from .schemas import ChatRequest
 from .support_topics import (
@@ -73,7 +74,9 @@ def _apn_was_suggested(history: list[dict]) -> bool:
 
 def _still_not_working(message: str) -> bool:
     text = message.casefold().replace('ё', 'е')
-    return bool(re.search(r'не\s+помог|не\s+заработал|не\s+работ|проблема\s+сохраня', text))
+    return bool(re.match(
+        r'(?:нет,? )?(?:не помогло|не заработало|все еще не работает|проблема сохраняется)\b', text,
+    ))
 
 
 def _handoff(question: str, checked: list[str], *, intent: str | None = 'general',
@@ -199,7 +202,12 @@ class ChatService:
                 yield _operator_handoff(subscriber, question, previous_intent)
             return
 
-        if _apn_was_suggested(history) and _still_not_working(message):
+        country = country_followup(message, history)
+        classified_intent = explicit_intent(message, local, country)
+        if (_apn_was_suggested(history)
+                and (local == 'internet' or _still_not_working(message))
+                and classified_intent not in ('roaming', 'modem_settings', 'no_signal')
+                and classify(_previous_question(history, '')) == 'internet'):
             yield {'type': 'status', 'label': 'Повторно проверяю данные профиля…'}
             diagnosis = self._diagnose(await get_profile())
             if diagnosis.reason != 'all_clear':
@@ -211,8 +219,6 @@ class ChatService:
                                'абоненту предложена проверка APN.')
             return
 
-        country = country_followup(message, history)
-        classified_intent = explicit_intent(message, local, country)
         route = _ROUTES.get(classified_intent, local)
         result = None
         if classified_intent is None and is_unexplained_fragment(message):
@@ -277,10 +283,17 @@ class ChatService:
         if route == 'account':
             yield {'type': 'status', 'label': 'Проверяю тариф, баланс и остатки…'}
             subscriber = await get_profile()
-            if (classified_intent == 'data_limit' and reports_exhaustion(message)
-                    and not re.search(r'минут|смс|sms', message, re.I)
-                    and internet_volume(subscriber) == 0):
-                yield self._diagnose(subscriber).event()
+            if classified_intent == 'data_limit' and reports_exhaustion(message):
+                named_units = (('мин', r'\bминут'), ('SMS', r'\b(?:смс|sms)\b'),
+                               ('ГБ', r'\b(?:интернет|трафик|гигабайт|гб)'))
+                units = [unit for unit, pattern in named_units if re.search(pattern, message, re.I)]
+                unit = units[0] if units else 'ГБ'
+                if len(units) > 1:
+                    yield tariff_card(subscriber)
+                elif unit == 'ГБ' and internet_volume(subscriber) == 0:
+                    yield self._diagnose(subscriber).event()
+                else:
+                    yield package_status_event(subscriber, unit)
             else:
                 yield tariff_card(subscriber)
             return
@@ -295,7 +308,9 @@ class ChatService:
         await get_profile()
         # Уточнение «А в Турции?» отдельно от истории плохо ищется в БЗ.
         query = message
-        if classified_intent == 'roaming' and 'роуминг' not in message.casefold():
+        if country:
+            query = f'роуминг {country} {roaming_subject(history, message)}'.strip()
+        elif classified_intent == 'roaming' and 'роуминг' not in message.casefold():
             query = f'роуминг {message}'
         elif classified_intent == 'modem_settings' and 'apn' not in message.casefold():
             subject = 'режим модема раздача интернета' if 'раздач' in message.casefold() else 'настройки APN модема'
@@ -304,8 +319,6 @@ class ChatService:
             query = f'нет сотовой связи {message}'
         elif classified_intent == 'change_tariff':
             query = f'тарифы {message}'
-        if country:
-            query = f'{query} {roaming_subject(history)}'.strip()
         try:
             articles = _articles(await self.repository.kb_search(query))
         except StandError as exc:
@@ -314,20 +327,27 @@ class ChatService:
             articles = []
         if country:
             articles = location_articles(articles, country)
-        fallback = _handoff(query if country else message, ['профиль', 'база знаний'], intent=classified_intent,
-                            summary='Не удалось подготовить проверенный ответ по базе знаний.')
+        if classified_intent == 'modem_settings':
+            articles = [article for article in articles if re.search(
+                r'разда|модем|точк\w* доступа|apn', ' '.join(article.values()), re.I
+            )]
+
+        fallback = reference_fallback(classified_intent, message, country=country)
+        if fallback is None:
+            fallback = _handoff(message, ['профиль', 'база знаний'], intent=classified_intent,
+                                summary='Не удалось подготовить проверенный ответ по базе знаний.')
         if not articles or not self.model.available:
-            unverified_place = country and not normalized(message).startswith(('а ', 'в ', 'во ', 'на '))
-            if not classified_intent or unverified_place or not (has_support_terms(message) or country):
+            if not classified_intent or not (has_support_terms(message) or country):
                 yield _clarify(rephrase=True)
             else:
                 yield fallback
             return
         yield {'type': 'status', 'label': 'Готовлю и проверяю ответ…'}
         try:
-            answer = await phrase(self.model, articles, query)
+            phrasing_question = f'{query}. Вопрос абонента: {message}' if country else query
+            answer = await phrase(self.model, articles, phrasing_question)
         except Exception:
-            logger.warning('Не удалось получить проверенный ответ модели; передаём вопрос оператору.')
+            logger.warning('Не удалось получить проверенный ответ модели.')
             yield fallback
             return
         yield {'type': 'message', 'text': answer}

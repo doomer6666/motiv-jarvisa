@@ -55,3 +55,18 @@ def tariff_card(profile: dict) -> dict:
         else:
             rows.append({'label': label, 'value': 'Нет данных'})
     return {'type': 'card', 'title': 'Тариф, баланс и остатки', 'rows': rows}
+
+
+def package_status_event(profile: dict, unit: str) -> dict:
+    packs = resource_packs(profile) or []
+    volumes = [number(pack.get('volume')) for pack in packs
+               if (kind := _unit_kind(pack.get('unit_name'))) and kind[1] == unit]
+    if not volumes or any(volume is None or volume < 0 for volume in volumes):
+        return {'type': 'message', 'text': f'Не удалось проверить остаток пакета ({unit}).'}
+
+    text = f'По данным тарифа осталось {decimal_text(sum(volumes))} {unit}.'
+    event = {'type': 'message', 'text': text}
+    if unit == 'ГБ':
+        event['text'] += ' Если интернет при этом не работает или стал медленным, могу проверить причину.'
+        event['buttons'] = [{'kind': 'reply', 'label': 'Проверить интернет', 'text': 'Не работает интернет'}]
+    return event

@@ -27,13 +27,31 @@ _TARIFF_ACTION = re.compile(
     r'(?:(?:по)?меня(?:ть|йте)|смени(?:ть|те)) (?:мой |текущий )?тариф(?: на .+)?'
     r'|(?:переведите(?: меня)?|хочу перейти) на (?:другой |новый )?тариф(?: .+)?'
 )
+_PACKAGE = (r'(?:интернет[- ])?пакет(?: (?:мобильного )?интернета| трафика| минут| смс| sms)?'
+            r'|трафик|гигабайт\w*|гб|минуты|смс|sms')
 _EXHAUSTED = re.compile(
-    r'\b(?:пакет(?: интернета| трафика)? (?:исчерпан|закончился)|'
-    r'(?:исчерпан|закончился) (?:интернет[- ]?)?пакет|'
-    r'(?:закончились|кончились) (?:гигабайты|гб))\b'
+    rf'\b(?:(?:{_PACKAGE}) (?:уже )?(?:исчерпан\w*|законч\w*|кончил\w*)|'
+    rf'(?:исчерпан\w*|законч\w*|кончил\w*) (?:весь |все )?(?:{_PACKAGE}))\b'
 )
+_SIGNAL_GENERIC = re.compile(
+    r'(?:почему |подскажите,? )?(?:у меня )?(?:(?:нет|пропала|пропадает) (?:сотовой |сотовая |мобильной |мобильная )?связ[ьи]|'
+    r'(?:(?:сотовая |мобильная )?связь (?:не работает|пропала)|'
+    r'не работает (?:сотовая |мобильная )?связь)|нет (?:сотовой |мобильной )?сети|пропала (?:сотовая |мобильная )?сеть)(?: сегодня| уже давно)?'
+)
+_SIGNAL_DETAIL = re.compile(
+    r'\b(?:не (?:проходят|идут) звонки|звонки не (?:проходят|идут)|не могу (?:по)?звонить|'
+    r'(?:телефон )?не (?:находит|ловит|видит) (?:сотовую |мобильную )?сеть|'
+    r'не видит (?:сим\w*|sim\w*)(?:[- ]карт\w*)?|только sos|(?:пишет|показывает) нет сети|нет сигнала (?:сотовой |мобильной )?сети)\b'
+)
+_NET = r'(?:интернет|инет|мобильн\w* данн)\w*'
+_SLOW = r'(?:лага|тормоз|тупит|медлен|завис|еле груз|долго груз)\w*'
+_SLOW_INTERNET = re.compile(rf'\b(?:{_NET}[^.!?]{{0,22}}\b{_SLOW}|{_SLOW}[^.!?]{{0,22}}\b{_NET})')
+_ROAMING = re.compile(r'роуминг|за границ|за рубеж|в зарубежн')
+_MODEM = re.compile(r'\b(?:модем\w*|роутер\w*|разда(?:ч|ть|ю)\w*|apn|точк\w* доступа)\b')
+
 # Только географическая форма короткого уточнения. Контекст проверяется отдельно.
-_LOCATION = re.compile(r'(?:а )?(?:в|во|на) ([а-яё-]+(?: [а-яё-]+){0,2})', re.I)
+_PLACE = r'[а-яa-z]+(?:[- ][а-яa-z]+){0,3}'
+_LOCATION = re.compile(rf'(?:а )?(?:в|во|на) ({_PLACE})', re.I)
 
 
 # Используются при сбое модели и для подтверждения запроса с неизвестным классом.
@@ -76,7 +94,10 @@ def normalized(message: str) -> str:
 
 
 def clarification(intent: str | None, message: str) -> dict | None:
-    if intent not in _QUESTIONS or _BARE_TOPICS.get(normalized(message)) != intent:
+    text = normalized(message)
+    if intent not in _QUESTIONS:
+        return None
+    if _BARE_TOPICS.get(text) != intent and not (intent == 'no_signal' and _SIGNAL_GENERIC.fullmatch(text)):
         return None
     question, replies = _QUESTIONS[intent]
     return {'type': 'message', 'text': question, 'buttons': [
@@ -90,20 +111,26 @@ def is_topic_clarification(event: dict) -> bool:
 
 
 def country_followup(message: str, history: list[dict]) -> str | None:
+    text = normalized(message)
+    if re.search(r'погод|фильм|баланс|тариф|списан|оператор|модем', text):
+        return None
+    # Например «Сколько стоит интернет в роуминге в Южной Корее?».
+    if _ROAMING.search(text):
+        place = re.search(rf'\bроуминг\w* (?:в|во|на) ({_PLACE})$', text)
+        return place[1] if place else None
+
     previous = next((h['content'] for h in reversed(history) if h['role'] == 'user'), '')
-    if not re.search(r'роуминг|за границ|за рубеж', previous, re.I):
+    assistant = next((h['content'] for h in reversed(history) if h['role'] == 'assistant'), '')
+    asked_country = assistant == _QUESTIONS['roaming'][0]
+    if not (_ROAMING.search(normalized(previous)) or asked_country):
         return None
-    place = _LOCATION.fullmatch(normalized(message))
-    if re.search(r'погод|фильм|баланс|тариф|списан|оператор|модем', normalized(message)):
-        return None
+    place = _LOCATION.fullmatch(text)
     if place:
         return place[1]
-    # После собственного вопроса «В какой стране...» возможен однословный ответ.
-    if (history and history[-1]['role'] == 'assistant'
-            and history[-1]['content'] == _QUESTIONS['roaming'][0]
-            and re.fullmatch(r'[а-яё-]+', normalized(message))
-            and normalized(message) not in {'спасибо', 'привет', 'интернет', 'роуминг', 'звонки', 'смс', 'нет', 'да', 'помогите'}):
-        return normalized(message)
+    if (asked_country and re.fullmatch(_PLACE, text)
+            and not has_support_terms(text)
+            and text not in {'спасибо', 'привет', 'нет', 'да', 'помогите'}):
+        return text
     return None
 
 
@@ -115,12 +142,14 @@ def explicit_intent(message: str, local: str, country: str | None) -> str | None
         return 'roaming'
     if local == 'charges' and re.search(r'погод|фильм|рецепт', text):
         return 'dispute_charge'
-    if re.search(r'\b(?:не проходят звонки|телефон не находит сотовую сеть)\b', text):
-        return 'no_signal'
-    if local == 'general' and re.search(r'роуминг|за границ|за рубеж', text):
+    if local in ('general', 'internet') and _ROAMING.search(text):
         return 'roaming'
-    if local == 'general' and re.search(r'модем|раздач|\bapn\b', text):
+    if local in ('general', 'internet') and _MODEM.search(text):
         return 'modem_settings'
+    if _SIGNAL_GENERIC.fullmatch(text) or _SIGNAL_DETAIL.search(text):
+        return 'no_signal'
+    if local in ('general', 'internet', 'account') and _SLOW_INTERNET.search(text):
+        return 'slow_internet'
     if not known_unsupported_request(text) and _MISSING_PAYMENT.search(text) and re.search(
             r'платеж|попол|оплат|деньг|денег', text):
         return 'payment_not_received'
@@ -135,11 +164,12 @@ def tariff_advice(message: str) -> bool:
                           r'|какие (?:у вас есть )?варианты|варианты подешевле', message, re.I))
 
 
-def roaming_subject(history: list[dict]) -> str:
+def roaming_subject(history: list[dict], message: str) -> str:
     previous = next((h['content'] for h in reversed(history) if h['role'] == 'user'), '')
     topics = ((r'интернет|трафик', 'интернет'), (r'звон', 'звонки'),
               (r'смс|sms', 'SMS'), (r'стои|цен', 'стоимость'))
-    return ' '.join(name for pattern, name in topics if re.search(pattern, previous, re.I))
+    subject = message if _ROAMING.search(normalized(message)) else f'{previous} {message}'
+    return ' '.join(name for pattern, name in topics if re.search(pattern, subject, re.I))
 
 
 def reports_exhaustion(message: str) -> bool:
@@ -150,7 +180,7 @@ def location_articles(articles: list[dict], place: str) -> list[dict]:
     # Совпадение падежных форм (Турции/Турция, Казахстане/Казахстан).
     def stem(word: str) -> str:
         return re.sub(r'(?:ия|ии|ию|ие|ая|ой|ую|ые|ых|ах|е|а|у|ы)$', '', word.casefold())
-    wanted = {stem(w) for w in place.split()}
+    wanted = {stem(w) for w in re.findall(r'[а-яёa-z]+', place, re.I)}
     return [article for article in articles if wanted.issubset({
-        stem(w) for w in re.findall(r'[а-яё-]+', ' '.join(article.values()), re.I)
+        stem(w) for w in re.findall(r'[а-яёa-z]+', ' '.join(article.values()), re.I)
     })]

@@ -57,7 +57,7 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
     assert 'm022: маршрут handoff → self' in out
     assert 'm103: маршрут' not in out
     assert 'm044: маршрут self → handoff' in out  # смена тарифа теперь требует оператора
-    assert 'Routing accuracy (офлайн): 0.938 (165/176)' in out
+    assert 'Routing accuracy (офлайн): 0.943 (166/176)' in out
     assert all('+7 (900) 000-00-01' not in message for message, _ in classifier.calls)
     assert '[номер телефона]' in next(message for message, _ in classifier.calls if '[номер телефона]' in message)
     assert len(checkpoint.read_text().splitlines()) == len(rows)

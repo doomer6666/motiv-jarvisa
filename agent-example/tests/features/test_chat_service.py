@@ -125,10 +125,11 @@ def test_valid_mock_model_response_only_uses_kb_facts(profiles):
     assert model.complete_json.await_count == 2  # классификация и формулировка
 
 
-def test_unconfigured_model_produces_handoff(profiles):
+def test_unconfigured_model_uses_roaming_reference(profiles):
     events, _, model = run_service(profiles['9000000008'], 'Как работает роуминг?',
                                    kb={'results': [{'text': 'Информация о роуминге.'}]})
-    assert events[-1]['type'] == 'handoff'
+    assert events[-1]['buttons'][0]['label'] == 'Условия роуминга МОТИВа'
+    assert all(event['type'] != 'handoff' for event in events)
     model.complete_json.assert_not_awaited()
 
 
