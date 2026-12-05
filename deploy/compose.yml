@@ -1,0 +1,31 @@
+services:
+  agent:
+    image: ghcr.io/doomer6666/motiv-jarvisa:${IMAGE_TAG:?Deploy the release or load .release.env}
+    environment:
+      STAND_URL: ${STAND_URL:?Set STAND_URL in .env}
+      CLIENT_ID: ${CLIENT_ID:?Set CLIENT_ID in .env}
+      CLIENT_SECRET: ${CLIENT_SECRET:?Set CLIENT_SECRET in .env}
+      LLM_BASE_URL: ${LLM_BASE_URL:?Set LLM_BASE_URL in .env}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:?Set LLM_MODEL in .env}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  app:
+    image: ghcr.io/doomer6666/motiv-jarvisa-app:${IMAGE_TAG:?Deploy the release or load .release.env}
+    ports:
+      - "127.0.0.1:${APP_PORT:-3000}:80"
+    depends_on:
+      agent:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
