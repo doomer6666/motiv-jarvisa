@@ -9,6 +9,7 @@
 """
 import json
 import os
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Header
@@ -43,8 +44,56 @@ async def stand(method: str, path: str, token: str, **kw) -> dict:
         return r.json()
 
 
+INTENT_PROMPT = Path(__file__).with_name("intent_prompt.txt").read_text(encoding="utf-8")
+
+
+async def classify_intent(msg: ChatIn):
+    raw = (
+        await llm([
+            {"role": "system", "content": INTENT_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"history": msg.history[-4:], "message": msg.message},
+                    ensure_ascii=False,
+                ),
+            },
+        ])
+    ).strip()
+
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = "\n".join(raw.splitlines()[1:-1])
+
+    fallback = {"scope": "unclear", "intent_id": 0}
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        return fallback
+
+    if not isinstance(result, dict):
+        return fallback
+
+    scope = result.get("scope")
+    intent_id = result.get("intent_id")
+    if (
+        scope not in ("motiv", "unclear", "off_topic")
+        or type(intent_id) is not int
+        or not 0 <= intent_id <= 15
+        or (scope != "motiv" and intent_id != 0)
+    ):
+        return fallback
+
+    return {"scope": scope, "intent_id": intent_id}
+
+
 async def handle(msg: ChatIn, token: str):
     """Асинхронный генератор событий. Здесь будет ваш агент."""
+    yield {"type": "status", "label": "Определяю тему обращения…"}
+    intent = await classify_intent(msg)
+    print(
+        f"scope={intent['scope']} intent_id={intent['intent_id']}",
+        flush=True,
+    )
     yield {"type": "status", "label": "Получаю данные абонента…"}
     profile = await stand("GET", "/profile", token)
     yield {"type": "status", "label": "Ищу в базе знаний…"}
