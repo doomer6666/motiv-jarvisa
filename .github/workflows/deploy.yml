@@ -33,7 +33,9 @@ jobs:
           context: ./agent-example
           file: ./agent-example/Dockerfile
           push: true
-          tags: ghcr.io/doomer6666/motiv-jarvisa:${{ github.sha }}
+          tags: |
+            ghcr.io/doomer6666/motiv-jarvisa:${{ github.sha }}
+            ghcr.io/doomer6666/motiv-jarvisa:latest
 
       - name: Build and push app
         uses: docker/build-push-action@v6
@@ -42,7 +44,9 @@ jobs:
           file: ./app/Dockerfile
           target: server
           push: true
-          tags: ghcr.io/doomer6666/motiv-jarvisa-app:${{ github.sha }}
+          tags: |
+            ghcr.io/doomer6666/motiv-jarvisa-app:${{ github.sha }}
+            ghcr.io/doomer6666/motiv-jarvisa-app:latest
           build-args: |
             REACT_APP_AGENT_URL=/chat
             REACT_APP_STAND_TOKEN_URL=/oauth/token
@@ -57,7 +61,5 @@ jobs:
           script: |
             set -eu
             cd /opt/motiv
-            export IMAGE_TAG='${{ github.sha }}'
             docker compose -f compose.yml pull agent app
             docker compose -f compose.yml up -d --wait agent app
-            printf 'IMAGE_TAG=%s\n' "$IMAGE_TAG" > .release.env
