@@ -61,53 +61,60 @@ export async function proactiveHint({ profile, token }) {
         body: '{}',
       });
       if (r.ok) return (await r.json()) || null;
-    } catch (e) {
-      /* необязательный метод */
-    }
+    } catch (e) { /* необязательный метод */ }
   }
   return null;
 }
 
-// --- удалённый агент: SSE или JSON ---
-async function* remoteAgent({ message, history, token }) {
-  const r = await fetch(AGENT_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream, application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ message, history }),
-  });
-  if (!r.ok) throw new Error(`Агент ответил ${r.status}`);
-  const ctype = r.headers.get('content-type') || '';
-  if (!ctype.includes('text/event-stream') || !r.body) {
-    const data = await r.json();
-    for (const ev of data.events || []) yield ev;
-    return;
+// Общий лимит на один ответ агента (включая потоковую передачу). Агент сам ждёт
+// стенд до 10 с и модель до ~30 с, поэтому лимит с запасом больше этой суммы.
+export const AGENT_TIMEOUT_MS = 60000;
+
+export class AgentTimeoutError extends Error {
+  constructor() {
+    super('Агент не ответил вовремя. Попробуйте ещё раз.');
+    this.name = 'AgentTimeoutError';
   }
-  const reader = r.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const parts = buf.split('\n\n');
-    buf = parts.pop();
-    for (const chunk of parts) {
-      const data = chunk
-        .split('\n')
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trim())
-        .join('\n');
-      if (!data || data === '[DONE]') continue;
-      try {
-        yield JSON.parse(data);
-      } catch (e) {
-        /* пропускаем битую строку */
+}
+
+// --- удалённый агент: SSE или JSON ---
+async function* remoteAgent({ message, history, token, timeoutMs = AGENT_TIMEOUT_MS }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const r = await fetch(AGENT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ message, history }),
+      signal: controller.signal,
+    });
+    if (!r.ok) throw new Error(`Агент ответил ${r.status}`);
+    const ctype = r.headers.get('content-type') || '';
+    if (!ctype.includes('text/event-stream') || !r.body) {
+      const data = await r.json();
+      for (const ev of data.events || []) yield ev;
+      return;
+    }
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    for (; ;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop();
+      for (const chunk of parts) {
+        const data = chunk.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+        if (!data || data === '[DONE]') continue;
+        try { yield JSON.parse(data); } catch (e) { /* пропускаем битую строку */ }
       }
     }
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new AgentTimeoutError();
+    throw e;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -121,11 +128,7 @@ async function* demoAgent({ message }) {
       text: 'Агент пока не подключён. Задайте **REACT_APP_AGENT_URL** или перепишите `runAgent()` в src/agent.js.',
       buttons: [
         { kind: 'reply', label: 'Показать возможности интерфейса', text: '/demo' },
-        {
-          kind: 'handoff',
-          label: 'Проверить передачу оператору',
-          summary: 'Демо: проверка передачи диалога оператору.',
-        },
+        { kind: 'handoff', label: 'Проверить передачу оператору', summary: 'Демо: проверка передачи диалога оператору.' },
       ],
     };
     return;
@@ -137,16 +140,12 @@ async function* demoAgent({ message }) {
   yield {
     type: 'card',
     title: 'Карточка с цифрами',
-    rows: [
-      { label: 'Поле', value: 'Значение' },
-      { label: 'Ещё поле', value: '123,45 ₽' },
-    ],
+    rows: [{ label: 'Поле', value: 'Значение' }, { label: 'Ещё поле', value: '123,45 ₽' }],
   };
   yield {
     type: 'message',
-    text:
-      'Текст с **жирным** и [ссылкой](https://example.com). Ниже — кнопки всех видов. ' +
-      'Кнопка услуги запускает настоящее подтверждение на стенде (роуминг бесплатный, его можно включать и выключать). Кнопка пополнения выдаёт ссылку на оплату, платит человек.',
+    text: 'Текст с **жирным** и [ссылкой](https://example.com). Ниже — кнопки всех видов. '
+      + 'Кнопка услуги запускает настоящее подтверждение на стенде (роуминг бесплатный, его можно включать и выключать). Кнопка пополнения выдаёт ссылку на оплату, платит человек.',
     buttons: [
       { kind: 'reply', label: 'Ответ-кнопка', text: 'Нажата ответ-кнопка' },
       { kind: 'link', label: 'Ссылка', url: 'https://example.com' },
