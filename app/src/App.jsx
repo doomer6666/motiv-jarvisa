@@ -25,9 +25,15 @@ export default function App() {
   const loadProfile = useCallback(() => {
     setProfileError('');
     return getProfile()
-      .then((p) => { setProfile(p); return p; })
+      .then((p) => {
+        setProfile(p);
+        return p;
+      })
       .catch((e) => {
-        if (e.status === 401) { setAuthed(false); return null; }
+        if (e.status === 401) {
+          setAuthed(false);
+          return null;
+        }
         setProfileError(e.message);
         return null;
       });
@@ -38,21 +44,37 @@ export default function App() {
     setProfile(null);
     setHint(null);
     loadProfile().then((p) => {
-      if (p) proactiveHint({ profile: p, token: getToken() }).then(setHint).catch(() => {});
+      if (p)
+        proactiveHint({ profile: p, token: getToken() })
+          .then(setHint)
+          .catch(() => {});
     });
   }, [authed, loadProfile]);
 
   // Вернулись со страницы оплаты (или из «телефона абонента») — подтягиваем свежий профиль.
   useEffect(() => {
     if (!authed) return undefined;
-    const onVisible = () => { if (document.visibilityState === 'visible') loadProfile(); };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadProfile();
+    };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
-    return () => { document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible); };
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
   }, [authed, loadProfile]);
 
-  const goChat = (text = null, from = 'home') => { setSeed(text); setPrev(from); setScreen('chat'); };
-  const logout = () => { setAuthed(false); setProfile(null); setScreen('home'); };
+  const goChat = (text = null, from = 'home') => {
+    setSeed(text);
+    setPrev(from);
+    setScreen('chat');
+  };
+  const logout = () => {
+    setAuthed(false);
+    setProfile(null);
+    setScreen('home');
+  };
 
   useEffect(() => {
     if (screen !== 'chat') return undefined;
@@ -67,13 +89,25 @@ export default function App() {
       <div className="frame">
         <div className="screen">
           <StatusBar />
-          {!authed && <LoginScreen onLogin={() => { setScreen('home'); setAuthed(true); }} />}
+          {!authed && (
+            <LoginScreen
+              onLogin={() => {
+                setScreen('home');
+                setAuthed(true);
+              }}
+            />
+          )}
 
           {authed && screen === 'home' && (
             <>
-              <HomeScreen profile={profile} error={profileError} hint={hint}
-                onHint={(h) => goChat(h.message || null, 'home')} onOpenMenu={() => setMenu(true)}
-                onTopUp={() => setTopUp(true)} />
+              <HomeScreen
+                profile={profile}
+                error={profileError}
+                hint={hint}
+                onHint={(h) => goChat(h.message || null, 'home')}
+                onOpenMenu={() => setMenu(true)}
+                onTopUp={() => setTopUp(true)}
+              />
               <TabBar active="home" onNavigate={setScreen} />
             </>
           )}
@@ -84,11 +118,32 @@ export default function App() {
             </>
           )}
           {authed && screen === 'chat' && (
-            <ChatScreen seed={seed} onConsumeSeed={() => setSeed(null)} onBack={() => setScreen(prev)}
-              onProfileChanged={loadProfile} />
+            <ChatScreen
+              seed={seed}
+              onConsumeSeed={() => setSeed(null)}
+              onBack={() => setScreen(prev)}
+              onProfileChanged={loadProfile}
+            />
           )}
-          {topUp && <TopUpSheet onClose={() => setTopUp(false)} onDone={() => { setTopUp(false); loadProfile(); }} />}
-          {menu && <AccountMenu onClose={() => setMenu(false)} onChanged={loadProfile} onLogout={() => { setMenu(false); logout(); }} />}
+          {topUp && (
+            <TopUpSheet
+              onClose={() => setTopUp(false)}
+              onDone={() => {
+                setTopUp(false);
+                loadProfile();
+              }}
+            />
+          )}
+          {menu && (
+            <AccountMenu
+              onClose={() => setMenu(false)}
+              onChanged={loadProfile}
+              onLogout={() => {
+                setMenu(false);
+                logout();
+              }}
+            />
+          )}
         </div>
       </div>
     </div>

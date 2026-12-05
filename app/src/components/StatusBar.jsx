@@ -32,7 +32,9 @@ export default function StatusBar() {
         <svg className="ic-b" viewBox="0 0 33 14">
           <rect x="0.8" y="1" width="27" height="12" rx="3.6" fill="none" stroke="#fff" strokeWidth="1.2" />
           <rect x="29.2" y="4.3" width="2.4" height="5.4" rx="1" fill="#fff" />
-          <text x="14.3" y="10.4" fontSize="8.2" textAnchor="middle" fill="#fff" fontWeight="700">54</text>
+          <text x="14.3" y="10.4" fontSize="8.2" textAnchor="middle" fill="#fff" fontWeight="700">
+            54
+          </text>
         </svg>
       </div>
     </div>

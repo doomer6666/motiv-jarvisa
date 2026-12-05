@@ -66,9 +66,14 @@ test.each([
 
 test('успешный вход вызывает onLogin и сохраняет сессию', async () => {
   const payload = btoa(JSON.stringify({ subscriber_number: '9000000001' }));
-  fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({
-    access_token: `a.${payload}.b`, refresh_token: 'refresh',
-  }) });
+  fetch.mockResolvedValue({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      access_token: `a.${payload}.b`,
+      refresh_token: 'refresh',
+    }),
+  });
   const onLogin = jest.fn();
   await act(async () => root.render(<LoginScreen onLogin={onLogin} />));
   await act(async () => {

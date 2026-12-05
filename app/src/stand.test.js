@@ -35,7 +35,9 @@ test('вход через относительный прокси не отпр�
   expect(request.headers).toEqual({ 'Content-Type': 'application/x-www-form-urlencoded' });
   expect(request.headers.Authorization).toBeUndefined();
   expect(Object.fromEntries(new URLSearchParams(request.body))).toEqual({
-    grant_type: 'password', username: '9000000001', password: 'p+@',
+    grant_type: 'password',
+    username: '9000000001',
+    password: 'p+@',
   });
   expect(JSON.stringify(request)).not.toContain('test-secret');
 });
@@ -57,7 +59,8 @@ test('истёкший токен обновляется через прокси
   expect(refreshUrl).toBe('/oauth/token');
   expect(refreshRequest.headers.Authorization).toBeUndefined();
   expect(Object.fromEntries(new URLSearchParams(refreshRequest.body))).toEqual({
-    grant_type: 'refresh_token', refresh_token: 'old-refresh',
+    grant_type: 'refresh_token',
+    refresh_token: 'old-refresh',
   });
   expect(fetch.mock.calls[3][1].headers.Authorization).toBe('Bearer new-token');
   expect(getSession().refresh_token).toBe('new-refresh');

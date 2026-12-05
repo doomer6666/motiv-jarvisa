@@ -14,8 +14,22 @@ const money = (x) => Number(x).toLocaleString('ru-RU', { minimumFractionDigits: 
 
 // Главный экран: данные — из GET /profile стенда. hint — проактивная подсказка агента (бонус).
 export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, onTopUp }) {
-  if (error) return <div className="screen-body"><div className="card form-err">{error}</div></div>;
-  if (!profile) return <div className="screen-body"><div className="typing" style={{ margin: 24 }}><span /><span /><span /></div></div>;
+  if (error)
+    return (
+      <div className="screen-body">
+        <div className="card form-err">{error}</div>
+      </div>
+    );
+  if (!profile)
+    return (
+      <div className="screen-body">
+        <div className="typing" style={{ margin: 24 }}>
+          <span />
+          <span />
+          <span />
+        </div>
+      </div>
+    );
 
   const b = profile.billing || {};
   const plan = (b.tariff && b.tariff.tariffPlan) || {};
@@ -32,13 +46,17 @@ export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, o
           {fmtPhone(profile.owner?.msisdn)}
           <IconChevronDown className="chev" />
         </div>
-        <button className="acct-user" onClick={onOpenMenu} aria-label="Меню абонента"><IconUser /></button>
+        <button className="acct-user" onClick={onOpenMenu} aria-label="Меню абонента">
+          <IconUser />
+        </button>
       </div>
 
       {hint && (
         <div className="alert">
           <div className="alert-row">
-            <div className="alert-ic"><AlertIcon /></div>
+            <div className="alert-ic">
+              <AlertIcon />
+            </div>
             <div style={{ flex: 1 }}>
               <div className="alert-tt">{hint.title}</div>
               {hint.text && <div className="alert-sub">{hint.text}</div>}
@@ -52,24 +70,41 @@ export default function HomeScreen({ profile, error, hint, onHint, onOpenMenu, o
 
       <div className="card">
         <div className="bal-row">
-          <div className={'bal-sum' + (balance < 0 ? ' neg' : '')}>{money(balance)} <span className="rub">₽</span></div>
-          <button className="btn-fill" type="button" onClick={onTopUp}>Пополнить</button>
+          <div className={'bal-sum' + (balance < 0 ? ' neg' : '')}>
+            {money(balance)} <span className="rub">₽</span>
+          </div>
+          <button className="btn-fill" type="button" onClick={onTopUp}>
+            Пополнить
+          </button>
         </div>
         <div className="bal-sub">
-          Списание по тарифу {plan.nextChargeDate || '—'}{abon ? ` · ${money(abon)} ₽` : ''}
+          Списание по тарифу {plan.nextChargeDate || '—'}
+          {abon ? ` · ${money(abon)} ₽` : ''}
         </div>
       </div>
 
       <div className="card">
         <div className="t-name">Тариф «{plan.name || '—'}»</div>
         <div className="usages">
-          {[['Гб', 'Гб'], ['Мин', 'Мин'], ['SMS', 'Смс']].map(([u, label]) => {
+          {[
+            ['Гб', 'Гб'],
+            ['Мин', 'Мин'],
+            ['SMS', 'Смс'],
+          ].map(([u, label]) => {
             const p = pick(u);
             return <Usage key={u} value={p ? p.volume : '—'} unit={label} nominal={p ? p.nominal : null} />;
           })}
         </div>
-        <div className="t-services">Подключенные услуги · {services.length}
-          <svg viewBox="0 0 24 24" fill="none" stroke="#9a9a9a" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <div className="t-services">
+          Подключенные услуги · {services.length}
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="#9a9a9a"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
             <path d="M9 6l6 6-6 6" />
           </svg>
         </div>
@@ -86,11 +121,23 @@ function Usage({ value, unit, nominal }) {
       <div className="ring">
         <svg viewBox="0 0 100 100">
           <circle cx="50" cy="50" r="42" fill="none" stroke="#3a3a3a" strokeWidth="7" />
-          <circle cx="50" cy="50" r="42" fill="none" stroke="#f37021" strokeWidth="7"
-            strokeLinecap="round" strokeDasharray="263.9" strokeDashoffset={263.9 * (1 - ratio)}
-            transform="rotate(-90 50 50)" />
+          <circle
+            cx="50"
+            cy="50"
+            r="42"
+            fill="none"
+            stroke="#f37021"
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeDasharray="263.9"
+            strokeDashoffset={263.9 * (1 - ratio)}
+            transform="rotate(-90 50 50)"
+          />
         </svg>
-        <div className="ring-val"><b>{value}</b><span>{unit}</span></div>
+        <div className="ring-val">
+          <b>{value}</b>
+          <span>{unit}</span>
+        </div>
       </div>
       <div className="usage-cap">{nominal ? `из ${nominal} ${unit}` : 'безлимит'}</div>
     </div>

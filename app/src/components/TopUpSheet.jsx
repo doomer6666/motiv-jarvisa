@@ -14,7 +14,11 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => { getProfile().then((p) => setLimit(p.payment_limit)).catch(() => {}); }, []);
+  useEffect(() => {
+    getProfile()
+      .then((p) => setLimit(p.payment_limit))
+      .catch(() => {});
+  }, []);
 
   const value = Number(String(amount).replace(',', '.'));
   const valid = Number.isFinite(value) && value >= 1 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
@@ -39,12 +43,21 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
             <div className="sheet-tt">Пополнить баланс</div>
             <div className="presets">
               {PRESETS.map((p) => (
-                <button key={p} type="button" className="btn-ghost" onClick={() => setAmount(String(p))}>{p} ₽</button>
+                <button key={p} type="button" className="btn-ghost" onClick={() => setAmount(String(p))}>
+                  {p} ₽
+                </button>
               ))}
             </div>
-            <input className="code-input" style={{ letterSpacing: 0 }} value={amount} autoFocus inputMode="decimal"
-              placeholder="Сумма, ₽" onChange={(e) => setAmount(e.target.value.replace(/[^\d.,]/g, ''))}
-              onKeyDown={(e) => e.key === 'Enter' && valid && !busy && create()} />
+            <input
+              className="code-input"
+              style={{ letterSpacing: 0 }}
+              value={amount}
+              autoFocus
+              inputMode="decimal"
+              placeholder="Сумма, ₽"
+              onChange={(e) => setAmount(e.target.value.replace(/[^\d.,]/g, ''))}
+              onKeyDown={(e) => e.key === 'Enter' && valid && !busy && create()}
+            />
             {limit && (
               <div className="sheet-note">
                 Лимит пополнения на аккаунт — {money(limit.limit_rub)} ₽, осталось {money(limit.left_rub)} ₽.
@@ -55,7 +68,9 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
               <button className="btn-fill" disabled={!valid || busy} onClick={create}>
                 {busy ? 'Готовим ссылку…' : 'Продолжить'}
               </button>
-              <button className="btn-ghost" onClick={onClose}>Отмена</button>
+              <button className="btn-ghost" onClick={onClose}>
+                Отмена
+              </button>
             </div>
           </>
         ) : (
@@ -64,11 +79,22 @@ export default function TopUpSheet({ amount: initial, onDone, onClose }) {
             <div className="sheet-note">
               Откройте страницу оплаты и нажмите «Оплатить». Это делает человек, не агент. Потом вернитесь сюда.
             </div>
-            <a className="btn-fill btn-block" style={{ textAlign: 'center', textDecoration: 'none' }}
-              href={withToken(link.url)} target="_blank" rel="noopener noreferrer">Перейти к оплате</a>
+            <a
+              className="btn-fill btn-block"
+              style={{ textAlign: 'center', textDecoration: 'none' }}
+              href={withToken(link.url)}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Перейти к оплате
+            </a>
             <div className="sheet-btns">
-              <button className="btn-ghost" style={{ flex: 1 }} onClick={() => onDone(link)}>Я оплатил(а)</button>
-              <button className="btn-ghost" onClick={onClose}>Закрыть</button>
+              <button className="btn-ghost" style={{ flex: 1 }} onClick={() => onDone(link)}>
+                Я оплатил(а)
+              </button>
+              <button className="btn-ghost" onClick={onClose}>
+                Закрыть
+              </button>
             </div>
           </>
         )}

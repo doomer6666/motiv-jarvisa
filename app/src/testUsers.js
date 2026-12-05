@@ -16,5 +16,5 @@ export const TEST_USERS = [
   ['9000000013', 'Корпоративный (ошибка входа)'],
 ];
 
-export const fmtPhone = (m) => (m && m.length === 10
-  ? `+7 ${m.slice(0, 3)} ${m.slice(3, 6)}-${m.slice(6, 8)}-${m.slice(8)}` : m || '');
+export const fmtPhone = (m) =>
+  m && m.length === 10 ? `+7 ${m.slice(0, 3)} ${m.slice(3, 6)}-${m.slice(6, 8)}-${m.slice(8)}` : m || '';

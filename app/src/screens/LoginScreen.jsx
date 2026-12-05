@@ -25,7 +25,9 @@ export default function LoginScreen({ onLogin }) {
 
   return (
     <div className="screen-body">
-      <div className="topbar"><div className="topbar-title">Вход</div></div>
+      <div className="topbar">
+        <div className="topbar-title">Вход</div>
+      </div>
       <form className="card login" onSubmit={submit}>
         <label className="fld">
           <span>Тестовый абонент</span>
@@ -44,7 +46,9 @@ export default function LoginScreen({ onLogin }) {
           <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
         </label>
         {error && <div className="form-err">{error}</div>}
-        <button className="btn-fill btn-block" disabled={busy}>{busy ? 'Входим…' : 'Войти'}</button>
+        <button className="btn-fill btn-block" disabled={busy}>
+          {busy ? 'Входим…' : 'Войти'}
+        </button>
       </form>
       <div className="version">Тестовый стенд. Все данные вымышленные.</div>
     </div>

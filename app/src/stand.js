@@ -28,7 +28,8 @@ let session = load();
 function load() {
   try {
     const urlToken = new URLSearchParams(window.location.search).get('token');
-    if (urlToken) return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
+    if (urlToken)
+      return { access_token: urlToken, refresh_token: null, msisdn: msisdnFromJwt(urlToken), fromUrl: true };
     const raw = window.sessionStorage.getItem(KEY);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
@@ -41,7 +42,9 @@ function save(s) {
   try {
     if (s && !s.fromUrl) window.sessionStorage.setItem(KEY, JSON.stringify(s));
     else if (!s) window.sessionStorage.removeItem(KEY);
-  } catch (e) { /* хранилище недоступно — живём в памяти */ }
+  } catch (e) {
+    /* хранилище недоступно — живём в памяти */
+  }
 }
 
 function msisdnFromJwt(t) {
@@ -92,7 +95,10 @@ async function call(path, { method = 'GET', body, query } = {}, retried = false)
   const qs = query ? '?' + new URLSearchParams(query).toString() : '';
   const r = await fetch(`${STAND_URL}${path}${qs}`, {
     method,
-    headers: { Authorization: `Bearer ${session.access_token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({}));

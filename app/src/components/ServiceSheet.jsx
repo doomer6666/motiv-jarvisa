@@ -24,7 +24,10 @@ export default function ServiceSheet({ button, onDone, onClose }) {
         }
         setStep('confirm');
       })
-      .catch((e) => { setError(e.message); setStep('confirm'); });
+      .catch((e) => {
+        setError(e.message);
+        setStep('confirm');
+      });
   }, [button]);
 
   const verb = action === 'deactivate' ? 'Отключить' : 'Подключить';
@@ -38,7 +41,8 @@ export default function ServiceSheet({ button, onDone, onClose }) {
       setCode('');
       setStep('code');
     } catch (e) {
-      const extra = e.body && e.body.required_rub ? ` Нужно ${e.body.required_rub} ₽, на балансе ${e.body.balance_rub} ₽.` : '';
+      const extra =
+        e.body && e.body.required_rub ? ` Нужно ${e.body.required_rub} ₽, на балансе ${e.body.balance_rub} ₽.` : '';
       setError(e.message + extra);
       setStep('confirm');
     }
@@ -62,14 +66,23 @@ export default function ServiceSheet({ button, onDone, onClose }) {
   return (
     <div className="sheet-backdrop" onClick={onClose}>
       <div className="sheet" onClick={(e) => e.stopPropagation()}>
-        {step === 'loading' && <div className="typing"><span /><span /><span /></div>}
+        {step === 'loading' && (
+          <div className="typing">
+            <span />
+            <span />
+            <span />
+          </div>
+        )}
 
         {(step === 'confirm' || step === 'sending') && (
           <>
             <div className="sheet-tt">{item ? `${verb} «${item.name}»?` : 'Действие с услугой'}</div>
             {item && (
               <>
-                <div className="sheet-kv"><span>Стоимость</span><b>{action === 'deactivate' ? 'бесплатно' : price}</b></div>
+                <div className="sheet-kv">
+                  <span>Стоимость</span>
+                  <b>{action === 'deactivate' ? 'бесплатно' : price}</b>
+                </div>
                 <div className="sheet-note">{item.conditions}</div>
                 <div className="sheet-note">Мы отправим SMS с кодом подтверждения на ваш номер.</div>
               </>
@@ -81,7 +94,9 @@ export default function ServiceSheet({ button, onDone, onClose }) {
                   {step === 'sending' ? 'Отправляем код…' : verb}
                 </button>
               )}
-              <button className="btn-ghost" onClick={onClose}>Отмена</button>
+              <button className="btn-ghost" onClick={onClose}>
+                Отмена
+              </button>
             </div>
           </>
         )}
@@ -91,17 +106,29 @@ export default function ServiceSheet({ button, onDone, onClose }) {
             <div className="sheet-tt">Введите код из SMS</div>
             <div className="sheet-note">
               Код отправлен на ваш номер. На стенде SMS приходят в{' '}
-              <a href={phoneUrl()} target="_blank" rel="noopener noreferrer">телефон абонента</a>.
+              <a href={phoneUrl()} target="_blank" rel="noopener noreferrer">
+                телефон абонента
+              </a>
+              .
             </div>
-            <input className="code-input" value={code} autoFocus inputMode="numeric" maxLength={6}
-              placeholder="••••••" onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
-              onKeyDown={(e) => e.key === 'Enter' && code.length === 6 && confirm()} />
+            <input
+              className="code-input"
+              value={code}
+              autoFocus
+              inputMode="numeric"
+              maxLength={6}
+              placeholder="••••••"
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+              onKeyDown={(e) => e.key === 'Enter' && code.length === 6 && confirm()}
+            />
             {error && <div className="form-err">{error}</div>}
             <div className="sheet-btns">
               <button className="btn-fill" disabled={code.length !== 6 || step === 'confirming'} onClick={confirm}>
                 {step === 'confirming' ? 'Проверяем…' : 'Подтвердить'}
               </button>
-              <button className="btn-ghost" onClick={onClose}>Отмена</button>
+              <button className="btn-ghost" onClick={onClose}>
+                Отмена
+              </button>
             </div>
           </>
         )}

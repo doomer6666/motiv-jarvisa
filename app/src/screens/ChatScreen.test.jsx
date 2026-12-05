@@ -21,8 +21,7 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 let container;
 let root;
 
-const button = (label) => [...container.querySelectorAll('button')]
-  .find((item) => item.textContent.trim() === label);
+const button = (label) => [...container.querySelectorAll('button')].find((item) => item.textContent.trim() === label);
 
 async function click(label) {
   const element = button(label);
@@ -31,18 +30,31 @@ async function click(label) {
 }
 
 function mockEvents(events) {
-  runAgent.mockImplementation(async function* () { yield* events; });
+  runAgent.mockImplementation(async function* () {
+    yield* events;
+  });
 }
 
 beforeEach(async () => {
   jest.clearAllMocks();
   getToken.mockReturnValue('mock-token');
   withToken.mockImplementation((url) => url);
-  global.fetch = jest.fn(() => { throw new Error('В тесте не должно быть сетевых запросов'); });
+  global.fetch = jest.fn(() => {
+    throw new Error('В тесте не должно быть сетевых запросов');
+  });
   Element.prototype.scrollIntoView = jest.fn();
   getProfile.mockResolvedValue({
-    available_services: [{ id: 1740, name: 'Пакет 3 ГБ', price_rub: 230, period: 'разово',
-      conditions: 'Условия пакета', is_active: false, can_activate: true }],
+    available_services: [
+      {
+        id: 1740,
+        name: 'Пакет 3 ГБ',
+        price_rub: 230,
+        period: 'разово',
+        conditions: 'Условия пакета',
+        is_active: false,
+        can_activate: true,
+      },
+    ],
     payment_limit: { limit_rub: 15000, left_rub: 15000 },
   });
   container = document.createElement('div');
@@ -60,13 +72,22 @@ afterEach(() => {
 test('чат показывает моковые статус, текст, карточку и кнопки агента', async () => {
   mockEvents([
     { type: 'status', label: 'Проверяю баланс…' },
-    { type: 'message', text: 'Баланс проверен.', buttons: [
-      { kind: 'topup', label: 'Пополнить на 193,01 ₽', amount: 193.01 },
-      { kind: 'service', label: 'Подключить пакет', service_id: 1740, action: 'activate' },
-    ] },
-    { type: 'card', title: 'Ваш тариф', rows: [
-      { label: 'Баланс', value: '120,00 ₽' }, { label: 'Интернет', value: '4,5 ГБ' },
-    ] },
+    {
+      type: 'message',
+      text: 'Баланс проверен.',
+      buttons: [
+        { kind: 'topup', label: 'Пополнить на 193,01 ₽', amount: 193.01 },
+        { kind: 'service', label: 'Подключить пакет', service_id: 1740, action: 'activate' },
+      ],
+    },
+    {
+      type: 'card',
+      title: 'Ваш тариф',
+      rows: [
+        { label: 'Баланс', value: '120,00 ₽' },
+        { label: 'Интернет', value: '4,5 ГБ' },
+      ],
+    },
   ]);
   await click('Не работает интернет');
   expect(runAgent).toHaveBeenCalledWith({ message: 'Не работает интернет', history: [], token: 'mock-token' });
@@ -81,10 +102,16 @@ test('чат показывает моковые статус, текст, ка�
 });
 
 test('кнопки услуги и пополнения не выполняют действия без подтверждения человека', async () => {
-  mockEvents([{ type: 'message', text: 'Выберите действие.', buttons: [
-    { kind: 'service', label: 'Подключить пакет', service_id: 1740, action: 'activate' },
-    { kind: 'topup', label: 'Пополнить на 193,01 ₽', amount: 193.01 },
-  ] }]);
+  mockEvents([
+    {
+      type: 'message',
+      text: 'Выберите действие.',
+      buttons: [
+        { kind: 'service', label: 'Подключить пакет', service_id: 1740, action: 'activate' },
+        { kind: 'topup', label: 'Пополнить на 193,01 ₽', amount: 193.01 },
+      ],
+    },
+  ]);
   await click('Не работает интернет');
   await click('Подключить пакет');
   expect(container.textContent).toContain('Подключить «Пакет 3 ГБ»?');
@@ -99,9 +126,12 @@ test('кнопки услуги и пополнения не выполняют 
 
 test('ответ-кнопка передаёт в агента историю сообщений и карточек', async () => {
   runAgent.mockImplementationOnce(async function* () {
-    yield { type: 'card', title: 'Баланс', rows: [{ label: 'Осталось', value: '120,00 ₽' }], buttons: [
-      { kind: 'reply', label: 'Проверить ещё раз', text: 'Проверьте баланс' },
-    ] };
+    yield {
+      type: 'card',
+      title: 'Баланс',
+      rows: [{ label: 'Осталось', value: '120,00 ₽' }],
+      buttons: [{ kind: 'reply', label: 'Проверить ещё раз', text: 'Проверьте баланс' }],
+    };
   });
   runAgent.mockImplementationOnce(async function* () {
     yield { type: 'message', text: 'Готово.' };
@@ -109,7 +139,9 @@ test('ответ-кнопка передаёт в агента историю с
   await click('Сколько у меня осталось ГБ?');
   await click('Проверить ещё раз');
   expect(runAgent).toHaveBeenLastCalledWith({
-    message: 'Проверьте баланс', token: 'mock-token', history: [
+    message: 'Проверьте баланс',
+    token: 'mock-token',
+    history: [
       { role: 'user', content: 'Сколько у меня осталось ГБ?' },
       { role: 'assistant', content: 'Баланс\nОсталось: 120,00 ₽' },
     ],
@@ -119,12 +151,23 @@ test('ответ-кнопка передаёт в агента историю с
 
 test('событие handoff от мокового агента один раз передаёт данные оператору', async () => {
   handoff.mockResolvedValue({ message: 'Передано оператору.', ticket_id: 'T-42' });
-  mockEvents([{ type: 'handoff', summary: 'Не помогла проверка APN', question: 'Нет интернета',
-    checked: ['баланс', 'пакеты'], intent: 'internet' }]);
+  mockEvents([
+    {
+      type: 'handoff',
+      summary: 'Не помогла проверка APN',
+      question: 'Нет интернета',
+      checked: ['баланс', 'пакеты'],
+      intent: 'internet',
+    },
+  ]);
   await click('Не работает интернет');
   expect(handoff).toHaveBeenCalledTimes(1);
-  expect(handoff).toHaveBeenCalledWith({ summary: 'Не помогла проверка APN', question: 'Нет интернета',
-    checked: ['баланс', 'пакеты'], intent: 'internet' });
+  expect(handoff).toHaveBeenCalledWith({
+    summary: 'Не помогла проверка APN',
+    question: 'Нет интернета',
+    checked: ['баланс', 'пакеты'],
+    intent: 'internet',
+  });
   expect(container.textContent).toContain('Передано оператору.');
   expect(container.textContent).toContain('T-42');
   expect(container.textContent).toContain('Оператор поддержки');

@@ -61,7 +61,9 @@ export async function proactiveHint({ profile, token }) {
         body: '{}',
       });
       if (r.ok) return (await r.json()) || null;
-    } catch (e) { /* необязательный метод */ }
+    } catch (e) {
+      /* необязательный метод */
+    }
   }
   return null;
 }
@@ -70,7 +72,11 @@ export async function proactiveHint({ profile, token }) {
 async function* remoteAgent({ message, history, token }) {
   const r = await fetch(AGENT_URL, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json', Authorization: `Bearer ${token}` },
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+      Authorization: `Bearer ${token}`,
+    },
     body: JSON.stringify({ message, history }),
   });
   if (!r.ok) throw new Error(`Агент ответил ${r.status}`);
@@ -90,9 +96,17 @@ async function* remoteAgent({ message, history, token }) {
     const parts = buf.split('\n\n');
     buf = parts.pop();
     for (const chunk of parts) {
-      const data = chunk.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+      const data = chunk
+        .split('\n')
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .join('\n');
       if (!data || data === '[DONE]') continue;
-      try { yield JSON.parse(data); } catch (e) { /* пропускаем битую строку */ }
+      try {
+        yield JSON.parse(data);
+      } catch (e) {
+        /* пропускаем битую строку */
+      }
     }
   }
 }
@@ -107,7 +121,11 @@ async function* demoAgent({ message }) {
       text: 'Агент пока не подключён. Задайте **REACT_APP_AGENT_URL** или перепишите `runAgent()` в src/agent.js.',
       buttons: [
         { kind: 'reply', label: 'Показать возможности интерфейса', text: '/demo' },
-        { kind: 'handoff', label: 'Проверить передачу оператору', summary: 'Демо: проверка передачи диалога оператору.' },
+        {
+          kind: 'handoff',
+          label: 'Проверить передачу оператору',
+          summary: 'Демо: проверка передачи диалога оператору.',
+        },
       ],
     };
     return;
@@ -119,12 +137,16 @@ async function* demoAgent({ message }) {
   yield {
     type: 'card',
     title: 'Карточка с цифрами',
-    rows: [{ label: 'Поле', value: 'Значение' }, { label: 'Ещё поле', value: '123,45 ₽' }],
+    rows: [
+      { label: 'Поле', value: 'Значение' },
+      { label: 'Ещё поле', value: '123,45 ₽' },
+    ],
   };
   yield {
     type: 'message',
-    text: 'Текст с **жирным** и [ссылкой](https://example.com). Ниже — кнопки всех видов. '
-      + 'Кнопка услуги запускает настоящее подтверждение на стенде (роуминг бесплатный, его можно включать и выключать). Кнопка пополнения выдаёт ссылку на оплату, платит человек.',
+    text:
+      'Текст с **жирным** и [ссылкой](https://example.com). Ниже — кнопки всех видов. ' +
+      'Кнопка услуги запускает настоящее подтверждение на стенде (роуминг бесплатный, его можно включать и выключать). Кнопка пополнения выдаёт ссылку на оплату, платит человек.',
     buttons: [
       { kind: 'reply', label: 'Ответ-кнопка', text: 'Нажата ответ-кнопка' },
       { kind: 'link', label: 'Ссылка', url: 'https://example.com' },
