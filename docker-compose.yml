@@ -4,20 +4,25 @@ services:
   app:
     build:
       context: ./app
+      target: server
       args:
-        REACT_APP_STAND_URL: ${STAND_URL}
-        REACT_APP_CLIENT_ID: ${CLIENT_ID}
-        REACT_APP_CLIENT_SECRET: ${CLIENT_SECRET}
-        # Адрес агента так, как его видит БРАУЗЕР (не имя сервиса в docker-сети)
-        REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-http://localhost:8000/chat}
+        # Этот адрес должен быть доступен из браузера, а не только из сети Docker.
+        REACT_APP_STAND_URL: ${STAND_PUBLIC_URL:-${STAND_URL}}
+        REACT_APP_AGENT_URL: ${AGENT_PUBLIC_URL:-/chat}
+        REACT_APP_STAND_TOKEN_URL: /oauth/token
     ports: ["3000:80"]
+    depends_on: [agent]
 
-  agent:   # замените своим агентом
+  agent:   # агент поддержки
     build: ./agent-example
     environment:
       STAND_URL: ${STAND_URL}
+      CLIENT_ID: ${CLIENT_ID}
+      CLIENT_SECRET: ${CLIENT_SECRET}
       # Ваша модель (организаторы модель не выдают) — задаётся в .env
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-}
+      SIM_VERIFICATION_URL: ${SIM_VERIFICATION_URL:-}
+      REGIONAL_WHITELIST_URL: ${REGIONAL_WHITELIST_URL:-}
     ports: ["8000:8000"]

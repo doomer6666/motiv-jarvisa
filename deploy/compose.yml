@@ -8,6 +8,8 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:?Set LLM_BASE_URL in .env}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:?Set LLM_MODEL in .env}
+      SIM_VERIFICATION_URL: ${SIM_VERIFICATION_URL:-}
+      REGIONAL_WHITELIST_URL: ${REGIONAL_WHITELIST_URL:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
