@@ -4,7 +4,8 @@ from __future__ import annotations
 from decimal import Decimal
 
 from src.app.shared.buttons import operator_button
-from src.app.shared.profile import connected_services, integer, number, rubles, service_button
+from src.app.shared.profile import (balance_of, billing_of, connected_services, integer, number,
+                                    rubles, service_button)
 
 
 def _service_names(profile: dict) -> dict[int, str]:
@@ -84,3 +85,20 @@ def charges_event(profile: dict) -> dict:
     buttons.append(operator_button())
     return {'type': 'card', 'title': 'Списания по платным услугам за период детализации',
             'rows': rows, 'buttons': buttons}
+
+
+def payment_status_event(profile: dict) -> dict:
+    """Разобрать журнал и баланс, не отождествляя разные платежи."""
+    payments = billing_of(profile).get('payment')
+    balance = balance_of(profile)
+    if not isinstance(payments, list) or any(not isinstance(payment, dict) for payment in payments):
+        history = 'История платежей сейчас недоступна.'
+    elif payments:
+        history = ('В истории есть недавние пополнения. Сверьте дату и сумму в истории платежей '
+                   'с чеком, чтобы проверить нужный платёж.')
+    else:
+        history = 'В доступной истории недавних пополнений нет.'
+    text = f'Текущий баланс: {rubles(balance)}. {history}' if balance is not None else history
+    text += (' Если нужного платежа нет, проверьте номер в чеке и подготовьте дату и сумму '
+             'платежа для оператора.')
+    return {'type': 'message', 'text': text, 'buttons': [operator_button()]}

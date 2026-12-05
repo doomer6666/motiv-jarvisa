@@ -23,7 +23,10 @@ def wants_dispute(message: str) -> bool:
 
 def classify(message: str) -> str:
     text = ' '.join(message.casefold().replace('ё', 'е').split())
-    if re.search(r'\bоператор\w*|жив(?:ой|ого)\s+(?:сотрудник|человек)', text):
+    if text.strip(' .!?') == 'оператор' or re.search(
+            r'\b(?:позв\w*|соедин\w*|переда\w*|переключ\w*|нужен|хочу|можно|дайте|'
+            r'связаться|поговорить|пообщаться)\b.{0,30}\b(?:оператор\w*|'
+            r'жив(?:ой|ого|ым)\s+(?:сотрудник|человек)\w*)', text):
         return 'operator'
     if wants_refund(text):
         return 'refund'

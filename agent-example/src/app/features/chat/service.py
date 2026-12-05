@@ -6,11 +6,12 @@ import re
 from collections.abc import AsyncIterator
 
 from src.app.features.account.cards import tariff_card
-from src.app.features.account.service import charges_event
+from src.app.features.account.service import charges_event, payment_status_event
 from src.app.features.account.service_actions import service_action_event
 from src.app.features.internet.service import diagnose_internet
 from src.app.lib.llm_client import LLMClient
 from src.app.shared.profile import internet_volume
+from src.app.lib.stand_client import StandError
 from src.app.shared.guard import (
     GuardError, check_subscriber, is_foreign_number, redact_numbers, require_bearer,
 )
@@ -19,8 +20,11 @@ from .intents import classify, mistaken_payment, wants_dispute, wants_refund
 from .phrasing import phrase
 from .repository import SubscriberRepository
 from .schemas import ChatRequest
-from .support_topics import (clarification, country_followup, explicit_intent,
-                             location_articles, reports_exhaustion, roaming_subject, tariff_advice)
+from .support_topics import (
+    clarification, country_followup, explicit_intent, has_support_terms, is_unexplained_fragment,
+    known_unsupported_request, location_articles, normalized, reports_exhaustion, roaming_subject,
+    requires_payment_review, tariff_advice,
+)
 
 logger = logging.getLogger(__name__)
 _GREETING = re.compile(
@@ -28,16 +32,14 @@ _GREETING = re.compile(
     r'помогите(?:,? пожалуйста)?)[.!?\s]*', re.IGNORECASE,
 )
 _OFF_TOPIC = re.compile(r'фильм|погод|рецепт|борщ|футбольн\w*\s+матч', re.IGNORECASE)
-_NAME = re.compile(r'[А-ЯЁ][а-яё]{1,29}[.!?]?')
 _THANKS_ONLY = re.compile(r'(?:(?:да|ага)[,\s]+)?(?:спасибо|благодарю)(?:\s+(?:вам|большое|огромное|вас))*[.!?\s]*',
                           re.IGNORECASE)
-_DOMAIN_WORDS = {'интернет', 'связь', 'роуминг', 'модем', 'симка', 'услуги'}
-# Неизвестные или не поддерживаемые действия передаются оператору.
+# Маршруты для известных классов.
 _ROUTES = {
     'internet_not_working': 'internet', 'slow_internet': 'internet',
     'get_tariff': 'account', 'subscription_fee_date': 'account',
     'data_limit': 'account', 'get_balance': 'account',
-    'dispute_charge': 'charges',
+    'dispute_charge': 'charges', 'payment_not_received': 'payment_status',
     'activate_service': 'activate_service', 'deactivate_service': 'deactivate_service',
     # Справка по связи и выбору тарифа — только по проверенной БЗ; никаких действий на стенде.
     'roaming': 'general', 'modem_settings': 'general',
@@ -45,8 +47,10 @@ _ROUTES = {
 }
 
 
-def _clarify() -> dict:
-    return {'type': 'message', 'text': 'Чем помочь?', 'buttons': [
+def _clarify(*, rephrase: bool = False) -> dict:
+    text = ('Я помогаю с услугами Мотива. Уточните, пожалуйста, что вы хотите узнать или сделать.'
+            if rephrase else 'Чем помочь?')
+    return {'type': 'message', 'text': text, 'buttons': [
         {'kind': 'reply', 'label': 'Интернет', 'text': 'Не работает интернет'},
         {'kind': 'reply', 'label': 'Баланс', 'text': 'Проверить баланс'},
         {'kind': 'reply', 'label': 'Списания', 'text': 'Почему списали деньги?'},
@@ -93,6 +97,8 @@ def _operator_handoff(profile: dict, question: str, intent: str | None, *,
         reason = 'Абонент оспаривает списание; нужна проверка оператора.'
     elif intent == 'change_tariff':
         reason = 'Абонент хочет сменить тариф. Для смены тарифа нужен оператор.'
+    elif intent == 'payment_not_received':
+        reason = 'Абоненту нужна проверка незачисленного платежа или коррекции баланса.'
     else:
         reason = 'Вопрос по услугам Мотива требует проверки оператором.'
     summary = f'{reason} Вопрос абонента: {question[:1500]}'
@@ -158,7 +164,9 @@ class ChatService:
             yield _clarify()
             return
         refund, dispute, mistaken = wants_refund(message), wants_dispute(message), mistaken_payment(message)
-        if refund or dispute:
+        # Одно упоминание денег не делает запрос обращением к оператору связи.
+        billing_dispute = (refund or dispute) and (mistaken or has_support_terms(message))
+        if billing_dispute:
             yield {'type': 'status', 'label': 'Готовлю обращение оператору…'}
             yield _operator_handoff(await get_profile(), message, None if mistaken else 'dispute_charge',
                                     refund=refund, mistaken=mistaken, dispute=dispute)
@@ -173,6 +181,9 @@ class ChatService:
             return
         if local == 'operator':
             question = _previous_question(history, message)
+            if normalized(message) == 'оператор' and not has_support_terms(question):
+                yield _clarify(rephrase=True)
+                return
             previous_intent = classify(question)
             yield {'type': 'status', 'label': 'Готовлю обращение оператору…'}
             subscriber = await get_profile()
@@ -204,6 +215,9 @@ class ChatService:
         classified_intent = explicit_intent(message, local, country)
         route = _ROUTES.get(classified_intent, local)
         result = None
+        if classified_intent is None and is_unexplained_fragment(message):
+            yield _clarify(rephrase=True)
+            return
         if self.model.available and classified_intent is None:
             try:
                 result = await self.classifier.classify(message, history)
@@ -215,13 +229,17 @@ class ChatService:
                 yield {'type': 'message', 'text': 'Я помогаю с услугами Мотива. '
                                                    'Могу подсказать по связи, тарифу или списаниям.'}
                 return
-            if topic == 'unclear' or (not result and local == 'general' and _NAME.fullmatch(message)
-                                      and message.rstrip('.!?').casefold() not in _DOMAIN_WORDS):
-                yield _clarify()
+            if topic == 'unclear':
+                yield _clarify(rephrase=True)
                 return
-            if result:
+            if result and result['intent']:
                 classified_intent = result['intent']
                 route = _ROUTES.get(classified_intent, 'handoff')
+            elif known_unsupported_request(message):
+                route = 'handoff'
+            elif result or not has_support_terms(message):
+                yield _clarify(rephrase=True)
+                return
 
         if classified_intent == 'change_tariff' and tariff_advice(message):
             route = 'general'
@@ -229,12 +247,20 @@ class ChatService:
         if detail:
             yield detail
             return
+        if classified_intent == 'payment_not_received' and requires_payment_review(message):
+            route = 'handoff'
+        if classified_intent == 'dispute_charge' and (refund or dispute):
+            route = 'handoff'
+        if (route == 'handoff' and classified_intent and local == 'general'
+                and not (has_support_terms(message) or country)):
+            yield _clarify(rephrase=True)
+            return
         if route == 'handoff':
             yield {'type': 'status', 'label': 'Готовлю обращение оператору…'}
             subscriber = await get_profile()
             if classified_intent == 'change_tariff':
                 yield {'type': 'message', 'text': 'Смену тарифа оформляет оператор. Передаю ему ваш запрос.'}
-            yield _operator_handoff(subscriber, message, classified_intent)
+            yield _operator_handoff(subscriber, message, classified_intent, refund=refund, dispute=dispute)
             return
         if route == 'internet':
             yield {'type': 'status', 'label': 'Проверяю причины по регламенту…'}
@@ -243,6 +269,10 @@ class ChatService:
         if route == 'charges':
             yield {'type': 'status', 'label': 'Проверяю детализацию списаний…'}
             yield charges_event(await get_profile())
+            return
+        if route == 'payment_status':
+            yield {'type': 'status', 'label': 'Проверяю баланс и историю платежей…'}
+            yield payment_status_event(await get_profile())
             return
         if route == 'account':
             yield {'type': 'status', 'label': 'Проверяю тариф, баланс и остатки…'}
@@ -276,13 +306,22 @@ class ChatService:
             query = f'тарифы {message}'
         if country:
             query = f'{query} {roaming_subject(history)}'.strip()
-        articles = _articles(await self.repository.kb_search(query))
+        try:
+            articles = _articles(await self.repository.kb_search(query))
+        except StandError as exc:
+            if exc.status in (401, 403):
+                raise
+            articles = []
         if country:
             articles = location_articles(articles, country)
         fallback = _handoff(query if country else message, ['профиль', 'база знаний'], intent=classified_intent,
                             summary='Не удалось подготовить проверенный ответ по базе знаний.')
         if not articles or not self.model.available:
-            yield fallback
+            unverified_place = country and not normalized(message).startswith(('а ', 'в ', 'во ', 'на '))
+            if not classified_intent or unverified_place or not (has_support_terms(message) or country):
+                yield _clarify(rephrase=True)
+            else:
+                yield fallback
             return
         yield {'type': 'status', 'label': 'Готовлю и проверяю ответ…'}
         try:

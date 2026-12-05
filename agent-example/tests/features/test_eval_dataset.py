@@ -47,18 +47,17 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
         raise AssertionError('Офлайн-репозиторий и мок не должны вызывать сеть')
 
     monkeypatch.setattr(httpx.AsyncClient, 'request', unexpected_request)
-    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 1  # прежняя разметка ниже порога маршрутизации
+    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 0
     assert len(classifier.calls) == len(rows)
     out = capsys.readouterr().out
     assert 'Intent Macro-F1: 1.000' in out and 'Topic accuracy: 1.000' in out
     assert 'Матрица ошибок intent_id' in out and 'p50=' in out and 'p95=' in out
     # Проверка с идеальной разметкой на фиктивном профиле — не качество настоящей модели.
-    # Часть разметки расходится с безопасными правилами: явный оператор передаётся
-    # человеку, off-topic остаётся в чате, непроверенные платежи — оператору.
+    # Старые метки сохраняем. Например, перевод по СБП остаётся за пределами поддержки.
     assert 'm022: маршрут handoff → self' in out
-    assert 'm103: маршрут clarify → handoff' in out
+    assert 'm103: маршрут' not in out
     assert 'm044: маршрут self → handoff' in out  # смена тарифа теперь требует оператора
-    assert 'Routing accuracy (офлайн): 0.886 (156/176)' in out
+    assert 'Routing accuracy (офлайн): 0.938 (165/176)' in out
     assert all('+7 (900) 000-00-01' not in message for message, _ in classifier.calls)
     assert '[номер телефона]' in next(message for message, _ in classifier.calls if '[номер телефона]' in message)
     assert len(checkpoint.read_text().splitlines()) == len(rows)
@@ -67,7 +66,7 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
     with checkpoint.open('a', encoding='utf-8') as file:
         file.write('{"signature":')
     classifier.calls.clear()
-    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 1  # прежняя разметка ниже порога маршрутизации
+    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 0
     assert not classifier.calls
     assert checkpoint.read_text().endswith('\n')
 

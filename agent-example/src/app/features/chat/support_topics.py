@@ -36,6 +36,41 @@ _EXHAUSTED = re.compile(
 _LOCATION = re.compile(r'(?:а )?(?:в|во|на) ([а-яё-]+(?: [а-яё-]+){0,2})', re.I)
 
 
+# Используются при сбое модели и для подтверждения запроса с неизвестным классом.
+_SUPPORT_TERMS = re.compile(
+    r'\b(?:мотив|интернет|инет|баланс|тариф|роуминг|модем|раздача|apn|сим|sim|esim|'
+    r'симк|смс|sms|гигабайт|гб|абонплат|абонентск|подписк|платеж|пополн|списа|'
+    r'телефон|связь|связи|звон|услуг|пакет|опци|плата|номер|зачисл)\w*'
+)
+_UNSUPPORTED_REQUEST = re.compile(
+    r'перенос\w* номер|перенес\w* номер|перенести .{0,35}номер|'
+    r'переход с номера|друг\w* оператор\w*|ошибочн\w* .{0,30}(?:перев|плат|попол)|'
+    r'паспортн\w* данн|переоформ\w*|\besim\b|к[эе]шб[эе]к|'
+    r'добав\w* номер|пополн\w* друг\w* номер|баланс предыдущего владельца'
+)
+_MISSING_PAYMENT = re.compile(
+    r'не (?:зачисл|поступ|дош)\w*|деньги (?:так и )?не (?:приш|отобража)\w*|'
+    r'денег на номере нет|в истории платежей пусто'
+)
+
+
+def has_support_terms(message: str) -> bool:
+    return bool(_SUPPORT_TERMS.search(normalized(message)))
+
+
+def known_unsupported_request(message: str) -> bool:
+    return bool(_UNSUPPORTED_REQUEST.search(normalized(message)))
+
+
+def is_unexplained_fragment(message: str) -> bool:
+    return len(normalized(message).split()) <= 1 and not has_support_terms(message)
+
+
+def requires_payment_review(message: str) -> bool:
+    return bool(re.search(r'зачисл\w* .*вручную|коррекц\w* баланс|скорректир\w* баланс|баланс скорректир',
+                          normalized(message)))
+
+
 def normalized(message: str) -> str:
     return ' '.join(message.casefold().replace('ё', 'е').strip(' .!?,').split())
 
@@ -86,6 +121,9 @@ def explicit_intent(message: str, local: str, country: str | None) -> str | None
         return 'roaming'
     if local == 'general' and re.search(r'модем|раздач|\bapn\b', text):
         return 'modem_settings'
+    if not known_unsupported_request(text) and _MISSING_PAYMENT.search(text) and re.search(
+            r'платеж|попол|оплат|деньг|денег', text):
+        return 'payment_not_received'
     if local == 'account' and _EXHAUSTED.search(text):
         return 'data_limit'
     return _BARE_TOPICS.get(text)

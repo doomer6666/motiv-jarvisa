@@ -49,7 +49,7 @@ def test_greeting_and_empty_request_ask_for_clarification_without_network(profil
 
 @pytest.mark.parametrize(('topic', 'expected'), [
     ('off_topic', 'Я помогаю с услугами Мотива'),
-    ('unclear', 'Чем помочь?'),
+    ('unclear', 'Уточните, пожалуйста'),
 ])
 def test_classifier_scope_stays_in_chat_without_profile_or_handoff(profiles, topic, expected):
     result = {'topic': topic, 'intent': None, 'confidence': 0.95}
@@ -65,7 +65,7 @@ def test_classifier_scope_stays_in_chat_without_profile_or_handoff(profiles, top
 def test_name_without_model_asks_to_clarify_without_profile(profiles):
     service, repo, _, classifier = setup_service(profiles['9000000008'], model_available=False)
     events = collect(service, 'Алексей')
-    assert events[-1]['text'] == 'Чем помочь?'
+    assert 'Уточните, пожалуйста' in events[-1]['text']
     repo.profile.assert_not_awaited()
     classifier.classify.assert_not_awaited()
 
@@ -114,14 +114,14 @@ def test_refund_request_is_never_handled_as_ordinary_charges(profiles, message):
     ('data_limit', '9000000008', 'card', 'Тариф, баланс и остатки'),
     ('dispute_charge', '9000000011', 'card', 'Списания по платным услугам'),
     ('no_signal', '9000000008', 'handoff', 'Не удалось подготовить проверенный ответ'),
-    ('payment_not_received', '9000000008', 'handoff', 'требует проверки оператором'),
+    ('payment_not_received', '9000000008', 'message', 'История платежей'),
     ('block_or_unblock_number', '9000000008', 'handoff', 'требует проверки оператором'),
     ('change_tariff', '9000000008', 'handoff', 'Для смены тарифа нужен оператор'),
 ])
 def test_model_intents_are_connected_to_existing_features(profiles, intent, msisdn, event_type, expected):
     result = {'topic': 'on_topic', 'intent': intent, 'confidence': 0.9}
     service, repo, _, classifier = setup_service(profiles[msisdn], result)
-    events = collect(service, 'Пожалуйста, помогите по моему запросу')
+    events = collect(service, 'Пожалуйста, помогите с услугами Мотива')
     assert events[-1]['type'] == event_type
     assert expected in (events[-1].get('text') or events[-1].get('title') or events[-1].get('summary'))
     repo.profile.assert_awaited_once()
@@ -278,7 +278,7 @@ def test_signal_and_tariff_questions_use_verified_kb_only(profiles, intent, mess
 def test_signal_and_tariff_fallback_to_handoff_when_no_article(profiles, intent):
     classification = {'topic': 'on_topic', 'intent': intent, 'confidence': 0.9}
     service, repo, model, _ = setup_service(profiles['9000000008'], classification)
-    events = collect(service, 'Помогите по вопросу')
+    events = collect(service, 'Помогите с услугами Мотива')
     assert events[-1]['type'] == 'handoff'
     repo.kb_search.assert_awaited_once()
     model.complete_json.assert_not_awaited()
@@ -383,8 +383,74 @@ def test_country_answer_after_roaming_prompt_and_switch_of_topic(profiles):
     prompt = collect(service, 'Роуминг')[-1]
     history = [{'role': 'user', 'content': 'Роуминг'}, {'role': 'assistant', 'content': prompt['text']}]
     event = collect(service, 'турция', history)[-1]
-    assert event['intent'] == 'roaming'
+    assert 'Уточните, пожалуйста' in event['text']  # фиктивная БЗ не нашла страну
     repo.kb_search.assert_awaited_once_with('роуминг турция')
     event = collect(service, 'Какая в Турции погода?', history)[-1]
     assert event['type'] == 'message' and 'помогаю с услугами' in event['text']
     repo.kb_search.assert_awaited_once()
+
+
+@pytest.mark.parametrize(('message', 'result'), [
+    ('мяу', {'topic': 'on_topic', 'intent': 'change_tariff'}),
+    ('!!!', None),
+    ('🤷', None),
+    ('бдыщ трям', {'topic': 'on_topic', 'intent': None}),
+    ('бдыщ трям', {'topic': 'unclear', 'intent': None}),
+    ('бдыщ трям', {'topic': 'on_topic', 'intent': 'block_or_unblock_number'}),
+    ('сегодня я видел красивое облако', None),
+    ('Назови имя оператора этого фильма', {'topic': 'off_topic', 'intent': None}),
+    ('Оператор', None),
+    ('Верните деньги за авиабилет', {'topic': 'off_topic', 'intent': None}),
+])
+def test_unrelated_or_unclear_messages_never_trigger_handoff(profiles, message, result):
+    service, repo, model, _ = setup_service(profiles['9000000008'], result, model_available=result is not None)
+    events = collect(service, message)
+    assert [event['type'] for event in events] == ['status', 'message']
+    assert 'услугами Мотива' in events[-1]['text']
+    repo.profile.assert_not_awaited()
+    repo.kb_search.assert_not_awaited()
+    model.complete_json.assert_not_awaited()
+
+
+def test_unknown_query_clarifies_after_classifier_failure(profiles):
+    service, repo, _, classifier = setup_service(profiles['9000000008'])
+    classifier.classify.side_effect = LLMError('Провайдер недоступен')
+    events = collect(service, 'хрясь брысь')
+    assert [event['type'] for event in events] == ['status', 'message']
+    repo.profile.assert_not_awaited()
+    repo.kb_search.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('payments', 'fragment'), [
+    ([], 'В доступной истории недавних пополнений нет.'),
+    ([{'sum': 500}], 'В истории есть недавние пополнения.'),
+    (None, 'История платежей сейчас недоступна.'),
+])
+def test_missing_payment_shows_safe_profile_facts_before_handoff(profiles, payments, fragment):
+    profile = profiles['9000000008']
+    profile['billing']['payment'] = payments
+    service, repo, _, _ = setup_service(profile, model_available=False)
+    question = 'Пополнил баланс на 700 рублей, деньги не поступили'
+    events = collect(service, question)
+    result = events[-1]
+    assert result['type'] == 'message'
+    assert fragment in result['text'] and '120,00 ₽' in result['text']
+    assert '700' not in result['text'] and '500' not in result['text']
+    assert 'handoff' not in [event['type'] for event in events]
+    assert result['buttons'][0]['label'] == 'Позвать оператора'
+    repo.profile.assert_awaited_once()
+    history = [{'role': 'user', 'content': question}, {'role': 'assistant', 'content': result['text']}]
+    assert collect(service, result['buttons'][0]['text'], history)[-1]['question'] == question
+
+
+@pytest.mark.parametrize('message', [
+    'Деньги не дошли. Прошу зачислить платёж вручную',
+    'Ваш сотрудник направил запрос по коррекции баланса. Когда его скорректируют?',
+])
+def test_manual_payment_review_is_handed_to_operator(profiles, message):
+    result = {'topic': 'on_topic', 'intent': 'payment_not_received', 'confidence': 0.95}
+    service, repo, _, _ = setup_service(profiles['9000000008'], result)
+    event = collect(service, message)[-1]
+    assert event['type'] == 'handoff' and event['intent'] == 'payment_not_received'
+    assert event['question'] == message
+    repo.kb_search.assert_not_awaited()

@@ -189,6 +189,7 @@ class _OfflineRepository:
             'billing': {
                 'tariff': {'tariffPlan': {'name': 'Тестовый', 'nextChargeDate': '17.12.2026'}},
                 'balance': [{'sum': '100'}],
+                'payment': [],
                 'services': {'service': [{'id': 1244, 'is_blocked': False}]},
                 'resourcePack': [{'unit_name': 'ГБ', 'volume': '5', 'nominal': '10'}],
             },
@@ -238,7 +239,7 @@ async def replay_route(message: str, history: list[dict], prediction: dict) -> s
     if not events:
         return 'error'
     event = events[-1]
-    if event == _clarify() or is_topic_clarification(event):
+    if event in (_clarify(), _clarify(rephrase=True)) or is_topic_clarification(event):
         return 'clarify'
     return {'handoff': 'handoff', 'message': 'self', 'card': 'self'}.get(event.get('type'), 'error')
 
