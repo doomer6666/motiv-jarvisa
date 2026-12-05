@@ -1,6 +1,7 @@
 """Оркестрация диалога: классификация, правила и безопасные действия."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -9,13 +10,14 @@ from src.app.features.account.cards import package_status_event, tariff_card
 from src.app.features.account.service import charges_event, payment_status_event
 from src.app.features.account.service_actions import service_action_event
 from src.app.features.internet.service import diagnose_internet
-from src.app.lib.llm_client import LLMClient
+from src.app.lib.llm_client import LLMClient, LLMError
 from src.app.shared.profile import internet_volume
 from src.app.lib.stand_client import StandError
 from src.app.shared.guard import (
     GuardError, check_subscriber, is_foreign_number, redact_numbers, require_bearer,
 )
 from .classifier import IntentClassifier
+from .extraction import extract_fields
 from .intents import classify, mistaken_payment, wants_dispute, wants_refund
 from .phrasing import phrase
 from .reference import reference_fallback
@@ -227,8 +229,14 @@ class ChatService:
         if self.model.available and classified_intent is None:
             try:
                 result = await self.classifier.classify(message, history)
-            except Exception:  # при сбое классификатора сохраняем правила и безопасный fallback
-                logger.warning('Классификатор недоступен; используем резервные правила.')
+            except LLMError as exc:
+                if exc.status_code is None:
+                    logger.warning('Классификатор недоступен; используем резервные правила.')
+                else:
+                    logger.warning('Классификатор недоступен (HTTP %s); используем резервные правила.',
+                                   exc.status_code)
+            except Exception:
+                logger.warning('Ошибка классификатора; используем резервные правила.')
         if classified_intent is None:
             topic = result['topic'] if result else None
             if topic == 'off_topic' or (not result and local == 'general' and _OFF_TOPIC.search(message)):
@@ -266,7 +274,19 @@ class ChatService:
             subscriber = await get_profile()
             if classified_intent == 'change_tariff':
                 yield {'type': 'message', 'text': 'Смену тарифа оформляет оператор. Передаю ему ваш запрос.'}
-            yield _operator_handoff(subscriber, message, classified_intent, refund=refund, dispute=dispute)
+            handoff = _operator_handoff(subscriber, message, classified_intent, refund=refund, dispute=dispute)
+            if classified_intent == 'payment_not_received' and self.model.available:
+                try:
+                    async with asyncio.timeout(5):
+                        fields = await extract_fields(self.model, message)
+                except (LLMError, TimeoutError):
+                    logger.warning('Не удалось извлечь сведения о платеже.')
+                else:
+                    labels = {'amount': 'сумма', 'date': 'дата', 'service': 'услуга'}
+                    details = [f'{label} — {fields[key]}' for key, label in labels.items() if fields[key] is not None]
+                    if details:
+                        handoff['summary'] += ' По словам абонента: ' + ', '.join(details) + '.'
+            yield handoff
             return
         if route == 'internet':
             yield {'type': 'status', 'label': 'Проверяю причины по регламенту…'}

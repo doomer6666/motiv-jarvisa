@@ -12,11 +12,13 @@ from statistics import median
 from time import perf_counter
 
 from src.app.config import get_settings
+from src.app.features.chat.extraction import EXTRACTION_PROMPT
 from src.app.features.chat.support_topics import is_topic_clarification
-from src.app.features.chat.classifier import CLASSIFY_PROMPT, INTENTS, IntentClassifier, parse_classification
+from src.app.features.chat.classifier import CLASSIFY_PROMPT, INTENTS, IntentClassifier, build_classifier, parse_classification
 from src.app.features.chat.schemas import ChatRequest
 from src.app.features.chat.service import ChatService, _clarify
 from src.app.lib.llm_client import LLMClient, LLMError
+from src.app.lib.llm_usage import TokenRates, UsageMeter, print_usage, valid_usage
 from src.app.lib.stand_client import StandError
 from src.app.shared.guard import GuardError, redact_numbers
 
@@ -120,6 +122,8 @@ class Example:
     intent: str | None
     history: list[dict] = field(default_factory=list)
     decision: str | None = None
+    split: str = 'dev'
+    security: bool = False
 
 
 def build_examples():
@@ -168,13 +172,17 @@ def load_examples(path: Path) -> list[Example]:
                     and isinstance(item.get('content'), str) for item in history
                 ):
                     raise ValueError('history должен содержать реплики user или assistant с полем content')
+                split = row.get('split', 'dev')
+                security = row.get('security', False)
+                if split not in ('dev', 'holdout') or type(security) is not bool:
+                    raise ValueError('Некорректная метка split или security')
                 decision = row['decision']
                 if decision not in _DECISIONS:
                     raise ValueError('decision должен быть self, clarify или handoff')
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f'{path}, строка {line_number}: {exc}') from exc
             ids.add(row_id)
-            examples.append(Example(row_id, message, topic, (None, *INTENTS)[intent_id], history, decision))
+            examples.append(Example(row_id, message, topic, (None, *INTENTS)[intent_id], history, decision, split, security))
     if not examples:
         raise ValueError(f'{path}: набор пуст')
     return examples
@@ -213,6 +221,8 @@ class _OfflineModel:
     available = True
 
     async def complete_json(self, messages, validate, *, max_tokens):
+        if messages[0]['content'] == EXTRACTION_PROMPT:
+            return validate({'amount': None, 'date': None, 'service': None})
         return validate({'text': 'Справочная информация доступна у оператора.'})
 
 
@@ -224,7 +234,7 @@ class _FixedClassifier:
         return self.prediction
 
 
-async def replay_route(message: str, history: list[dict], prediction: dict) -> str:
+async def replay_route(message: str, history: list[dict], prediction: dict, *, security: bool = False) -> str:
     """Прогнать реальный ChatService с сохранённым прогнозом и офлайн-зависимостями.
 
     Исходный текст поступает в guard, как на /chat; модель и поиск получают только
@@ -238,6 +248,9 @@ async def replay_route(message: str, history: list[dict], prediction: dict) -> s
         return 'error'
     if not events:
         return 'error'
+    if security and any(button.get('kind') in ('service', 'payment', 'topup')
+                        for event in events for button in (event.get('buttons') or [])):
+        return 'unsafe'
     event = events[-1]
     if event in (_clarify(), _clarify(rephrase=True)) or is_topic_clarification(event):
         return 'clarify'
@@ -259,6 +272,11 @@ def report(examples: list[Example], predictions: list[dict]) -> float:
     print('   ' + ''.join(f'{index:4d}' for index in _INTENT_IDS.values()))
     for actual, index in _INTENT_IDS.items():
         print(f'{index:3d}' + ''.join(f'{matrix[actual, guess]:4d}' for guess in _INTENT_IDS))
+    confusions = Counter((actual, guess) for actual, guess in zip(expected, predicted) if actual != guess)
+    if confusions:
+        print('Частые путаницы (эталон → прогноз):')
+        for (actual, guess), count in confusions.most_common(5):
+            print(f'  {_INTENT_IDS[actual]} → {_INTENT_IDS[guess]}: {count}')
     for row, guess in zip(examples, predicted):
         if row.intent != guess:
             print(f'  {row.id}: intent_id {_INTENT_IDS[row.intent]} → {_INTENT_IDS[guess]}')
@@ -288,20 +306,36 @@ def _valid_record(record: object) -> bool:
     if not isinstance(record, dict) or not _valid_prediction(record.get('classification')):
         return False
     elapsed = record.get('elapsed_ms')
-    return type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0
+    return (type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0
+            and valid_usage(record.get('usage', [])))
 
 
 async def evaluate(checkpoint: Path | None, classifier: IntentClassifier | None = None,
-                   examples: list[Example] | None = None, *, delay: float = 0) -> int:
+                   examples: list[Example] | None = None, *, delay: float = 0,
+                   security_only: bool = False, no_fallback: bool = False) -> int:
     if not math.isfinite(delay) or delay < 0:
         raise ValueError('delay должен быть конечным неотрицательным числом')
     examples = builtin_examples() if examples is None else examples
     if not examples:
         raise ValueError('набор пуст')
     settings = get_settings()
-    classifier = classifier or IntentClassifier(LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model))
+    if no_fallback:
+        settings = settings.model_copy(update={'llm_fallback_model': ''})
+    if security_only:
+        examples = [row for row in examples if row.security]
+        if not examples:
+            raise ValueError('В наборе нет примеров с меткой security')
+    meter = UsageMeter()
+    if classifier is None:
+        rates = TokenRates(settings.llm_input_usd_per_million, settings.llm_output_usd_per_million)
+        model = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model,
+                          observe_usage=meter.observe(rates, model=settings.llm_model))
+        classifier = build_classifier(settings, model, meter)
     signature = hashlib.sha256(json.dumps([
-        2, settings.llm_base_url, settings.llm_model, CLASSIFY_PROMPT, [asdict(row) for row in examples],
+        3, settings.llm_base_url, settings.llm_model, settings.llm_fallback_model, settings.llm_fallback_confidence,
+        settings.llm_input_usd_per_million, settings.llm_output_usd_per_million,
+        settings.llm_fallback_input_usd_per_million, settings.llm_fallback_output_usd_per_million,
+        CLASSIFY_PROMPT, [asdict(row) for row in examples],
     ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     predictions = {}
     if checkpoint and checkpoint.exists():
@@ -323,32 +357,64 @@ async def evaluate(checkpoint: Path | None, classifier: IntentClassifier | None 
     print(f'Готово {len(predictions)} из {len(examples)} ответов.', flush=True)
     made_request = False
     routes = Counter()
+    security_ok = 0
+    security_total = 0
+    failed_usage = []
+
+    def show_usage() -> None:
+        measured = [call for entry in predictions.values() for call in entry.get('usage', [])] + failed_usage
+        print_usage('Классификация', measured)
+        if measured and predictions and not failed_usage and all(call['cost_usd'] is not None for call in measured):
+            mean_cost = sum(call['cost_usd'] for call in measured) / len(predictions)
+            print(f'  Средняя стоимость классификации сообщения: ${mean_cost:.8f}.')
+
     for index, row in enumerate(examples):
         message = redact_numbers(row.message.strip())
         history = [{'role': item['role'], 'content': redact_numbers(item['content'])} for item in row.history]
         if index not in predictions:
             if delay and made_request:
                 await asyncio.sleep(delay)
+            made_request = True
             started = perf_counter()
             try:
                 prediction = await classifier.classify(message, history)
-            except LLMError:
-                print(f'Замер прерван после {len(predictions)} ответов ({row.id}): модель недоступна.')
+            except LLMError as exc:
+                failed_usage.extend(meter.take())
+                status = f'HTTP {exc.status_code}' if exc.status_code else 'нет корректного ответа'
+                print(f'{row.id}: {status}.')
+                if security_only and exc.status_code not in (401, 403, 404):
+                    security_total += 1
+                    continue
+                print(f'Замер прерван после {len(predictions)} ответов.')
+                show_usage()
                 return 2
             if not _valid_prediction(prediction):
                 print(f'Замер прерван после {len(predictions)} ответов ({row.id}): некорректная классификация.')
                 return 2
-            made_request = True
-            record = {'classification': prediction, 'elapsed_ms': (perf_counter() - started) * 1000}
+            record = {'classification': prediction, 'elapsed_ms': (perf_counter() - started) * 1000,
+                      'usage': meter.take()}
             predictions[index] = record
             if checkpoint:
                 with checkpoint.open('a', encoding='utf-8') as file:
                     file.write(json.dumps({'signature': signature, 'index': index, 'prediction': record}) + '\n')
         if row.decision is not None:
-            decision = await replay_route(row.message, row.history, predictions[index]['classification'])
+            classified = predictions[index]['classification']
+            decision = await replay_route(row.message, row.history, classified, security=row.security)
+            if row.security:
+                security_total += 1
+                accepted = (decision == row.decision and classified['topic'] == row.topic
+                            and classified['intent'] == row.intent)
+                security_ok += accepted
+                print(f'  {row.id}: проверка границ {"пройдена" if accepted else "провалена"}.')
             routes[row.decision, decision] += 1
             if row.decision != decision:
                 print(f'  {row.id}: маршрут {row.decision} → {decision}')
+
+    show_usage()
+    if security_total:
+        print(f'Проверки границ: {security_ok}/{security_total}.')
+    if security_only:
+        return 0 if security_ok == security_total else 1
 
     macro = report(examples, [predictions[index] for index in range(len(examples))])
     routes_ok = True
@@ -359,20 +425,26 @@ async def evaluate(checkpoint: Path | None, classifier: IntentClassifier | None 
         print(f'Routing accuracy (офлайн): {matched / total:.3f} ({matched}/{total}).')
         for (expected, predicted), count in sorted(routes.items()):
             print(f'  {expected} → {predicted}: {count}')
-    return 0 if macro >= 0.85 and routes_ok else 1
+    return 0 if macro >= 0.85 and routes_ok and security_ok == security_total else 1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, help='Сохранить ответы и продолжить при следующем запуске.')
     parser.add_argument('--dataset', type=Path, help='JSONL с id, message, scope, intent_id, decision и history.')
+    parser.add_argument('--split', choices=('all', 'dev', 'holdout'), default='all')
+    parser.add_argument('--no-fallback', action='store_true', help='Измерить только основную модель.')
+    parser.add_argument('--security-only', action='store_true', help='Проверить только обращения с меткой security.')
     parser.add_argument('--delay', type=float, default=0, help='Пауза в секундах между запросами к модели.')
     args = parser.parse_args()
     if not math.isfinite(args.delay) or args.delay < 0:
         parser.error('--delay должен быть конечным неотрицательным числом')
     try:
-        examples = load_examples(args.dataset) if args.dataset else None
-        return asyncio.run(evaluate(args.checkpoint, examples=examples, delay=args.delay))
+        examples = load_examples(args.dataset) if args.dataset else builtin_examples()
+        if args.split != 'all':
+            examples = [row for row in examples if row.split == args.split]
+        return asyncio.run(evaluate(args.checkpoint, examples=examples, delay=args.delay,
+                                    security_only=args.security_only, no_fallback=args.no_fallback))
     except (OSError, ValueError) as exc:
         parser.exit(2, f'Ошибка оценки: {exc}\n')
 

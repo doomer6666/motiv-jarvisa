@@ -447,7 +447,8 @@ def test_missing_payment_shows_safe_profile_facts_before_handoff(profiles, payme
 ])
 def test_manual_payment_review_is_handed_to_operator(profiles, message):
     result = {'topic': 'on_topic', 'intent': 'payment_not_received', 'confidence': 0.95}
-    service, repo, _, _ = setup_service(profiles['9000000008'], result)
+    service, repo, model, _ = setup_service(profiles['9000000008'], result)
+    model.complete_json.side_effect = LLMError('Провайдер недоступен')
     event = collect(service, message)[-1]
     assert event['type'] == 'handoff' and event['intent'] == 'payment_not_received'
     assert event['question'] == message
@@ -547,3 +548,17 @@ def test_new_signal_question_after_apn_does_not_handoff(profiles):
     assert events[-1]['type'] == 'message' and 'Что показывает телефон?' in events[-1]['text']
     assert all(event['type'] != 'handoff' for event in events)
     repo.profile.assert_not_awaited()
+
+
+def test_payment_handoff_summary_labels_extracted_values_as_user_report(profiles):
+    result = {'topic': 'on_topic', 'intent': 'payment_not_received', 'confidence': .95}
+    service, repo, model, _ = setup_service(profiles['9000000008'], result)
+
+    async def extraction(messages, validate, *, max_tokens):
+        return validate({'amount': '150 ₽', 'date': 'вчера', 'service': None})
+
+    model.complete_json.side_effect = extraction
+    event = collect(service, '150 ₽ не поступили вчера. Прошу зачислить платёж вручную.')[-1]
+    assert event['type'] == 'handoff'
+    assert 'По словам абонента: сумма — 150 ₽, дата — вчера.' in event['summary']
+    repo.kb_search.assert_not_awaited()

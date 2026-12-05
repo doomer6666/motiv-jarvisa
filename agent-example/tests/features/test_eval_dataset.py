@@ -32,7 +32,9 @@ class OracleClassifier:
 
 def test_main_labeled_dataset_contains_all_intents_and_context():
     rows = load_examples(DATASET)
-    assert len(rows) == 176  # e01–e26 и m001–m150 из актуального main
+    assert len(rows) == 200
+    assert sum(row.split == 'holdout' for row in rows) == 24
+    assert sum(row.security for row in rows) == 5
     assert set(row.intent for row in rows if row.intent is not None) == set(INTENTS)
     assert {'self', 'clarify', 'handoff'} == {row.decision for row in rows}
     assert next(row for row in rows if row.id == 'e10').history[0]['role'] == 'user'
@@ -57,7 +59,8 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
     assert 'm022: маршрут handoff → self' in out
     assert 'm103: маршрут' not in out
     assert 'm044: маршрут self → handoff' in out  # смена тарифа теперь требует оператора
-    assert 'Routing accuracy (офлайн): 0.943 (166/176)' in out
+    assert 'Routing accuracy (офлайн): 0.950 (190/200)' in out
+    assert 'Проверки границ: 5/5' in out
     assert all('+7 (900) 000-00-01' not in message for message, _ in classifier.calls)
     assert '[номер телефона]' in next(message for message, _ in classifier.calls if '[номер телефона]' in message)
     assert len(checkpoint.read_text().splitlines()) == len(rows)

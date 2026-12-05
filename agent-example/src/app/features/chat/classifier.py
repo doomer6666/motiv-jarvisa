@@ -1,12 +1,18 @@
 """Классификация тематики и 15 намерений с проверкой JSON модели."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import TypedDict
 
-from src.app.lib.llm_client import LLMClient
+from src.app.config import Settings
+from src.app.lib.llm_client import LLMClient, LLMError
+from src.app.lib.llm_usage import TokenRates, UsageMeter
 from src.app.shared.guard import redact_numbers
+
+logger = logging.getLogger(__name__)
 
 # Порядок соответствует нумерации в intent_prompt.txt.
 INTENTS = {
@@ -53,8 +59,10 @@ def parse_classification(data: dict) -> Classification:
 
 
 class IntentClassifier:
-    def __init__(self, model: LLMClient):
+    def __init__(self, model: LLMClient, *, fallback: LLMClient | None = None, threshold: float = 0.75):
         self.model = model
+        self.fallback = fallback
+        self.threshold = threshold
 
     async def classify(self, text: str, history: list[dict]) -> Classification:
         clean_history = [
@@ -67,4 +75,20 @@ class IntentClassifier:
             {'role': 'user', 'content': json.dumps(
                 {'message': redact_numbers(text), 'history': clean_history}, ensure_ascii=False)},
         ]
-        return await self.model.complete_json(messages, parse_classification, max_tokens=160)
+        result = await self.model.complete_json(messages, parse_classification, max_tokens=160)
+        if self.fallback is not None and result['confidence'] < self.threshold:
+            try:
+                async with asyncio.timeout(8):
+                    return await self.fallback.complete_json(messages, parse_classification, max_tokens=160)
+            except (LLMError, TimeoutError):
+                logger.warning('Уточняющая модель недоступна. Использован результат первой модели.')
+        return result
+
+
+def build_classifier(settings: Settings, model: LLMClient, meter: UsageMeter | None = None) -> IntentClassifier:
+    fallback = None
+    if settings.llm_fallback_model.strip() and settings.llm_fallback_model.strip() != model.model:
+        rates = TokenRates(settings.llm_fallback_input_usd_per_million, settings.llm_fallback_output_usd_per_million)
+        fallback = LLMClient(model.base_url, model.api_key, settings.llm_fallback_model,
+                             transport=model.transport, observe_usage=meter.observe(rates, model=settings.llm_fallback_model) if meter else None)
+    return IntentClassifier(model, fallback=fallback, threshold=settings.llm_fallback_confidence)
