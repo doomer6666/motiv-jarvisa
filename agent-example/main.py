@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 import guard
 import llm
+from stand_auth import router as stand_auth_router
 
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
@@ -28,6 +29,7 @@ _MISTAKEN_PAYMENT = re.compile(r"(?:верните|вернуть|возврат
 
 app = FastAPI(title="Агент поддержки Мотива")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.include_router(stand_auth_router)
 
 
 class ChatIn(BaseModel):

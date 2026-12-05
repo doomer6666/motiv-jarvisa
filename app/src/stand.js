@@ -8,6 +8,7 @@ const RAW_URL = process.env.REACT_APP_STAND_URL;
 export const STAND_URL = (RAW_URL === undefined ? 'http://localhost:8080' : RAW_URL).replace(/\/$/, '');
 const CLIENT_ID = process.env.REACT_APP_CLIENT_ID || 'demo';
 const CLIENT_SECRET = process.env.REACT_APP_CLIENT_SECRET || 'demo';
+const STAND_TOKEN_URL = process.env.REACT_APP_STAND_TOKEN_URL;
 const KEY = 'motiv_stand_session';
 
 // Ошибка стенда: { status, code, message } — тексты можно показывать абоненту.
@@ -54,11 +55,11 @@ export const getSession = () => session;
 export const getToken = () => (session ? session.access_token : null);
 
 async function tokenRequest(params) {
-  const r = await fetch(`${STAND_URL}/oauth/token`, {
+  const r = await fetch(STAND_TOKEN_URL || `${STAND_URL}/oauth/token`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      Authorization: 'Basic ' + btoa(`${CLIENT_ID}:${CLIENT_SECRET}`),
+      ...(STAND_TOKEN_URL ? {} : { Authorization: 'Basic ' + btoa(`${CLIENT_ID}:${CLIENT_SECRET}`) }),
     },
     body: new URLSearchParams(params).toString(),
   });
