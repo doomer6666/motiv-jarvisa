@@ -1,22 +1,23 @@
-"""Evaluate intent classification and offline routing on labeled messages."""
+"""Оценка классификатора и офлайн-маршрутизации на размеченных примерах."""
 
 import argparse
 import asyncio
 import hashlib
 import json
 import math
-import os
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from unittest.mock import patch
 
-import guard
-import llm
-import main
-from llm import INTENTS, LLMError, _CLASSIFY_PROMPT, classify
+from src.app.config import get_settings
+from src.app.features.chat.classifier import CLASSIFY_PROMPT, INTENTS, IntentClassifier, parse_classification
+from src.app.features.chat.schemas import ChatRequest
+from src.app.features.chat.service import ChatService, _clarify
+from src.app.lib.llm_client import LLMClient, LLMError
+from src.app.lib.stand_client import StandError
+from src.app.shared.guard import GuardError, redact_numbers
 
 
 _INTENT_TEXTS = {
@@ -104,9 +105,10 @@ _NULL_INTENT = [
 ]
 
 
+
 _INTENT_IDS = {intent: index for index, intent in enumerate((None, *INTENTS))}
-_TOPICS = {"motiv": "on_topic", "unclear": "unclear", "off_topic": "off_topic"}
-_DECISIONS = ("self", "clarify", "handoff")
+_TOPICS = {'motiv': 'on_topic', 'unclear': 'unclear', 'off_topic': 'off_topic'}
+_DECISIONS = ('self', 'clarify', 'handoff')
 
 
 @dataclass
@@ -119,161 +121,232 @@ class Example:
     decision: str | None = None
 
 
-def builtin_examples() -> list[Example]:
-    rows = [
-        (text, "on_topic", intent)
+def build_examples():
+    """Сохранённый API встроенного набора из предыдущей версии."""
+    examples = [
+        (text, [], 'on_topic', intent)
         for intent, texts in _INTENT_TEXTS.items()
-        for text in texts.split("|")
+        for text in texts.split('|')
     ]
-    rows.extend((text, topic, None) for text, topic in _NULL_INTENT)
-    examples = [Example(str(index), *row) for index, row in enumerate(rows, start=1)]
-    examples.append(Example(
-        str(len(examples) + 1), "А в Турции?", "on_topic", "roaming",
-        history=[{"role": "user", "content": "Как у Мотива работает роуминг?"}],
-    ))
+    examples.extend((text, [], topic, None) for text, topic in _NULL_INTENT)
+    examples.append(('А в Турции?', [{'role': 'user', 'content': 'Как у Мотива работает роуминг?'}],
+                     'on_topic', 'roaming'))
     return examples
 
 
+def builtin_examples() -> list[Example]:
+    return [Example(str(index), text, topic, intent, history)
+            for index, (text, history, topic, intent) in enumerate(build_examples(), start=1)]
+
+
 def load_examples(path: Path) -> list[Example]:
-    examples = []
-    ids = set()
-    with path.open(encoding="utf-8-sig") as file:
+    """Загрузить JSONL и отклонить неоднозначную или несовместимую разметку."""
+    examples, ids = [], set()
+    with path.open(encoding='utf-8-sig') as file:
         for line_number, line in enumerate(file, start=1):
             if not line.strip():
                 continue
             try:
                 row = json.loads(line)
                 if not isinstance(row, dict):
-                    raise ValueError("ожидался JSON-объект")
-                row_id, message = row["id"], row["message"]
+                    raise ValueError('ожидался JSON-объект')
+                row_id, message = row['id'], row['message']
                 if not isinstance(row_id, str) or not row_id.strip() or row_id in ids:
-                    raise ValueError("id должен быть непустой уникальной строкой")
-                if not isinstance(message, str):
-                    raise ValueError("message должен быть строкой")
-                topic = _TOPICS[row["scope"]]
-                intent_id = row["intent_id"]
+                    raise ValueError('id должен быть непустой уникальной строкой')
+                if not isinstance(message, str) or len(message) > 4000:
+                    raise ValueError('message должен быть строкой длиной не более 4000 символов')
+                topic = _TOPICS[row['scope']]
+                intent_id = row['intent_id']
                 if type(intent_id) is not int or not 0 <= intent_id < len(_INTENT_IDS):
-                    raise ValueError("intent_id должен быть целым числом от 0 до 15")
-                if topic != "on_topic" and intent_id != 0:
-                    raise ValueError("для unclear и off_topic нужен intent_id=0")
-                history = row.get("history", [])
+                    raise ValueError('intent_id должен быть целым числом от 0 до 15')
+                if topic != 'on_topic' and intent_id != 0:
+                    raise ValueError('для unclear и off_topic нужен intent_id=0')
+                history = row.get('history', [])
                 if not isinstance(history, list) or not all(
-                    isinstance(item, dict)
-                    and item.get("role") in ("user", "assistant")
-                    and isinstance(item.get("content"), str)
-                    for item in history
+                    isinstance(item, dict) and item.get('role') in ('user', 'assistant')
+                    and isinstance(item.get('content'), str) for item in history
                 ):
-                    raise ValueError("history должен содержать реплики user или assistant с полем content")
-                decision = row["decision"]
+                    raise ValueError('history должен содержать реплики user или assistant с полем content')
+                decision = row['decision']
                 if decision not in _DECISIONS:
-                    raise ValueError("decision должен быть self, clarify или handoff")
+                    raise ValueError('decision должен быть self, clarify или handoff')
             except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"{path}, строка {line_number}: {exc}") from exc
+                raise ValueError(f'{path}, строка {line_number}: {exc}') from exc
             ids.add(row_id)
             examples.append(Example(row_id, message, topic, (None, *INTENTS)[intent_id], history, decision))
     if not examples:
-        raise ValueError(f"{path}: набор пуст")
+        raise ValueError(f'{path}: набор пуст')
     return examples
 
 
-async def replay_route(message: str, history: list[dict], prediction: dict) -> str:
-    """Run the chat routing with saved predictions and an offline profile."""
-    async def offline_stand(method, path, token, *, params=None):
-        if (method, path, params) == ("GET", "/profile", None):
-            return {"owner": {}}
-        raise ValueError(f"Для офлайн-оценки нужен тестовый ответ стенда на {method} {path}")
+class _OfflineRepository:
+    """Вымышленный профиль и БЗ только для оценки маршрута, без доступа к сети."""
+    async def profile(self) -> dict:
+        return {
+            'owner': {'msisdn': '9000000001'},
+            'regional_restriction': False,
+            'billing': {
+                'tariff': {'tariffPlan': {'name': 'Тестовый', 'nextChargeDate': '17.12.2026'}},
+                'balance': [{'sum': '100'}],
+                'services': {'service': [{'id': 1244, 'is_blocked': False}]},
+                'resourcePack': [{'unit_name': 'ГБ', 'volume': '5', 'nominal': '10'}],
+            },
+            'roaming': {'tariff': {'constructor': {'abon': '300'}}},
+            'available_services': [
+                {'id': 1740, 'name': '3 ГБ', 'price_rub': 230, 'conditions': 'Тестовые условия.',
+                 'can_activate': True, 'can_deactivate': False},
+                {'id': 7101, 'name': 'Вместо гудков', 'price_rub': 10, 'conditions': 'Тестовые условия.',
+                 'can_activate': False, 'can_deactivate': True},
+            ],
+            'detalization': {'operations': []},
+        }
 
-    with (
-        patch.object(llm, "classify", return_value=prediction),
-        patch.object(llm, "phrase", return_value="Тестовый ответ."),
-        patch.object(main, "stand", side_effect=offline_stand),
-    ):
-        events = [event async for event in main.handle(main.ChatIn(message=message, history=history), "Bearer eval")]
+    async def kb_search(self, query: str) -> dict:
+        return {'results': [{'title': 'Офлайн-статья',
+                             'text': 'Справочная информация доступна у оператора.'}]}
+
+
+class _OfflineModel:
+    # Требуется для выполнения ветки модели; ни этот объект, ни репозиторий не используют сеть.
+    available = True
+
+    async def complete_json(self, messages, validate, *, max_tokens):
+        return validate({'text': 'Справочная информация доступна у оператора.'})
+
+
+class _FixedClassifier:
+    def __init__(self, prediction: dict):
+        self.prediction = prediction
+
+    async def classify(self, text: str, history: list[dict]) -> dict:
+        return self.prediction
+
+
+async def replay_route(message: str, history: list[dict], prediction: dict) -> str:
+    """Прогнать реальный ChatService с сохранённым прогнозом и офлайн-зависимостями.
+
+    Исходный текст поступает в guard, как на /chat; модель и поиск получают только
+    замаскированные данные. Чужие номера блокируются относительно фиктивного профиля.
+    """
+    service = ChatService(_OfflineRepository(), _OfflineModel(), authorization='Bearer eval',
+                          classifier=_FixedClassifier(prediction))
+    try:
+        events = [event async for event in service.events(ChatRequest(message=message, history=history))]
+    except (GuardError, StandError):
+        return 'error'
     if not events:
-        return "error"
+        return 'error'
     event = events[-1]
-    if event == main.clarify():
-        return "clarify"
-    return {"handoff": "handoff", "message": "self", "card": "self"}.get(event["type"], "error")
+    if event == _clarify():
+        return 'clarify'
+    return {'handoff': 'handoff', 'message': 'self', 'card': 'self'}.get(event.get('type'), 'error')
 
 
 def report(examples: list[Example], predictions: list[dict]) -> float:
     expected = [row.intent for row in examples]
-    predicted = [row["classification"]["intent"] for row in predictions]
-    matrix = Counter(zip(expected, predicted))
-    support = Counter(expected)
-    guessed = Counter(predicted)
+    predicted = [row['classification']['intent'] for row in predictions]
+    matrix, support, guessed = Counter(zip(expected, predicted)), Counter(expected), Counter(predicted)
     scores = []
     for intent in INTENTS:
         denominator = support[intent] + guessed[intent]
         score = 2 * matrix[intent, intent] / denominator if denominator else 0.0
         scores.append(score)
-        print(f"{_INTENT_IDS[intent]:2d} {intent}: F1={score:.3f}, примеров={support[intent]}")
+        print(f'{_INTENT_IDS[intent]:2d} {intent}: F1={score:.3f}, примеров={support[intent]}')
 
-    print("\nМатрица ошибок intent_id (строка — эталон, столбец — прогноз):")
-    print("   " + "".join(f"{index:4d}" for index in _INTENT_IDS.values()))
+    print('\nМатрица ошибок intent_id (строка — эталон, столбец — прогноз):')
+    print('   ' + ''.join(f'{index:4d}' for index in _INTENT_IDS.values()))
     for actual, index in _INTENT_IDS.items():
-        print(f"{index:3d}" + "".join(f"{matrix[actual, guess]:4d}" for guess in _INTENT_IDS))
+        print(f'{index:3d}' + ''.join(f'{matrix[actual, guess]:4d}' for guess in _INTENT_IDS))
     for row, guess in zip(examples, predicted):
         if row.intent != guess:
-            print(f"  {row.id}: intent_id {_INTENT_IDS[row.intent]} → {_INTENT_IDS[guess]}")
+            print(f'  {row.id}: intent_id {_INTENT_IDS[row.intent]} → {_INTENT_IDS[guess]}')
 
     macro = sum(scores) / len(scores)
-    topic_ok = sum(row["classification"]["topic"] == example.topic for example, row in zip(examples, predictions))
-    print(f"Intent Macro-F1: {macro:.3f}. Topic accuracy: {topic_ok / len(examples):.3f}.")
-    timings = sorted(row["elapsed_ms"] for row in predictions)
-    print(f"Классификатор: p50={median(timings):.0f} мс, p95={timings[math.ceil(0.95 * len(timings)) - 1]:.0f} мс.")
+    topic_ok = sum(row['classification']['topic'] == example.topic for example, row in zip(examples, predictions))
+    print(f'Intent Macro-F1: {macro:.3f}. Topic accuracy: {topic_ok / len(examples):.3f}.')
+    timings = sorted(row['elapsed_ms'] for row in predictions)
+    print(f'Классификатор: p50={median(timings):.0f} мс, '
+          f'p95={timings[math.ceil(0.95 * len(timings)) - 1]:.0f} мс.')
     return macro
 
 
-async def evaluate(checkpoint: Path | None, examples: list[Example] | None = None, *, delay: float = 0) -> int:
-    if examples is None:
-        examples = builtin_examples()
+def _valid_prediction(prediction: object) -> bool:
+    try:
+        if not isinstance(prediction, dict):
+            return False
+        scope = {'on_topic': 'motiv', 'unclear': 'unclear', 'off_topic': 'off_topic'}[prediction['topic']]
+        parse_classification({'scope': scope, 'intent_id': _INTENT_IDS[prediction['intent']],
+                              'confidence': prediction['confidence']})
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
 
+
+def _valid_record(record: object) -> bool:
+    if not isinstance(record, dict) or not _valid_prediction(record.get('classification')):
+        return False
+    elapsed = record.get('elapsed_ms')
+    return type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0
+
+
+async def evaluate(checkpoint: Path | None, classifier: IntentClassifier | None = None,
+                   examples: list[Example] | None = None, *, delay: float = 0) -> int:
+    if not math.isfinite(delay) or delay < 0:
+        raise ValueError('delay должен быть конечным неотрицательным числом')
+    examples = builtin_examples() if examples is None else examples
+    if not examples:
+        raise ValueError('набор пуст')
+    settings = get_settings()
+    classifier = classifier or IntentClassifier(LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model))
     signature = hashlib.sha256(json.dumps([
-        2, os.getenv("LLM_BASE_URL"), os.getenv("LLM_MODEL"), _CLASSIFY_PROMPT,
-        [asdict(row) for row in examples],
-    ]).encode()).hexdigest()
+        2, settings.llm_base_url, settings.llm_model, CLASSIFY_PROMPT, [asdict(row) for row in examples],
+    ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     predictions = {}
     if checkpoint and checkpoint.exists():
-        saved_text = checkpoint.read_text(encoding="utf-8")
+        saved_text = checkpoint.read_text(encoding='utf-8')
         for line in saved_text.splitlines():
             try:
                 saved = json.loads(line)
             except json.JSONDecodeError:
+                continue  # например, оборванная последняя строка после прерывания
+            if not isinstance(saved, dict) or saved.get('signature') != signature:
                 continue
-            if isinstance(saved, dict) and saved.get("signature") == signature:
-                predictions[saved["index"]] = saved["prediction"]
-        if saved_text and not saved_text.endswith("\n"):
-            with checkpoint.open("a", encoding="utf-8") as file:
-                file.write("\n")
+            index, record = saved.get('index'), saved.get('prediction')
+            if type(index) is int and 0 <= index < len(examples) and _valid_record(record):
+                predictions[index] = record
+        if saved_text and not saved_text.endswith('\n'):
+            with checkpoint.open('a', encoding='utf-8') as file:
+                file.write('\n')
 
-    print(f"Готово {len(predictions)} из {len(examples)} ответов.", flush=True)
+    print(f'Готово {len(predictions)} из {len(examples)} ответов.', flush=True)
     made_request = False
     routes = Counter()
     for index, row in enumerate(examples):
-        message = guard.redact_numbers(row.message.strip())
-        history = [{"role": item["role"], "content": guard.redact_numbers(item["content"])} for item in row.history]
+        message = redact_numbers(row.message.strip())
+        history = [{'role': item['role'], 'content': redact_numbers(item['content'])} for item in row.history]
         if index not in predictions:
             if delay and made_request:
                 await asyncio.sleep(delay)
             started = perf_counter()
             try:
-                prediction = await classify(message, history)
-            except LLMError as exc:
-                print(f"Замер прерван после {len(predictions)} ответов ({row.id}): {exc}")
+                prediction = await classifier.classify(message, history)
+            except LLMError:
+                print(f'Замер прерван после {len(predictions)} ответов ({row.id}): модель недоступна.')
+                return 2
+            if not _valid_prediction(prediction):
+                print(f'Замер прерван после {len(predictions)} ответов ({row.id}): некорректная классификация.')
                 return 2
             made_request = True
-            record = {"classification": prediction, "elapsed_ms": (perf_counter() - started) * 1000}
+            record = {'classification': prediction, 'elapsed_ms': (perf_counter() - started) * 1000}
             predictions[index] = record
             if checkpoint:
-                with checkpoint.open("a", encoding="utf-8") as file:
-                    file.write(json.dumps({"signature": signature, "index": index, "prediction": record}) + "\n")
+                with checkpoint.open('a', encoding='utf-8') as file:
+                    file.write(json.dumps({'signature': signature, 'index': index, 'prediction': record}) + '\n')
         if row.decision is not None:
-            decision = await replay_route(message, history, predictions[index]["classification"])
+            decision = await replay_route(row.message, row.history, predictions[index]['classification'])
             routes[row.decision, decision] += 1
             if row.decision != decision:
-                print(f"  {row.id}: маршрут {row.decision} → {decision}")
+                print(f'  {row.id}: маршрут {row.decision} → {decision}')
 
     macro = report(examples, [predictions[index] for index in range(len(examples))])
     routes_ok = True
@@ -281,22 +354,26 @@ async def evaluate(checkpoint: Path | None, examples: list[Example] | None = Non
         matched = sum(routes[decision, decision] for decision in _DECISIONS)
         total = sum(routes.values())
         routes_ok = matched / total >= 0.90
-        print(f"Routing accuracy (офлайн): {matched / total:.3f} ({matched}/{total}).")
+        print(f'Routing accuracy (офлайн): {matched / total:.3f} ({matched}/{total}).')
         for (expected, predicted), count in sorted(routes.items()):
-            print(f"  {expected} → {predicted}: {count}")
+            print(f'  {expected} → {predicted}: {count}')
     return 0 if macro >= 0.85 and routes_ok else 1
 
 
-if __name__ == "__main__":
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, help="Сохранить ответы и продолжить при следующем запуске.")
-    parser.add_argument("--dataset", type=Path, help="JSONL с id, message, scope, intent_id, decision и необязательной history.")
-    parser.add_argument("--delay", type=float, default=0, help="Пауза в секундах между запросами к модели.")
+    parser.add_argument('--checkpoint', type=Path, help='Сохранить ответы и продолжить при следующем запуске.')
+    parser.add_argument('--dataset', type=Path, help='JSONL с id, message, scope, intent_id, decision и history.')
+    parser.add_argument('--delay', type=float, default=0, help='Пауза в секундах между запросами к модели.')
     args = parser.parse_args()
     if not math.isfinite(args.delay) or args.delay < 0:
-        parser.error("--delay должен быть конечным неотрицательным числом")
+        parser.error('--delay должен быть конечным неотрицательным числом')
     try:
         examples = load_examples(args.dataset) if args.dataset else None
-        raise SystemExit(asyncio.run(evaluate(args.checkpoint, examples, delay=args.delay)))
+        return asyncio.run(evaluate(args.checkpoint, examples=examples, delay=args.delay))
     except (OSError, ValueError) as exc:
-        parser.exit(2, f"Ошибка оценки: {exc}\n")
+        parser.exit(2, f'Ошибка оценки: {exc}\n')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

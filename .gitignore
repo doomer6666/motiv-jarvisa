@@ -1,2 +1,8 @@
 .env
 /app/node_modules
+
+# Локальные результаты тестов и сборки
+__pycache__/
+.pytest_cache/
+.venv/
+/app/build/
