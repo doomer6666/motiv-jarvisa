@@ -10,6 +10,7 @@ from src.app.features.account.service import charges_event
 from src.app.features.account.service_actions import service_action_event
 from src.app.features.internet.service import diagnose_internet
 from src.app.lib.llm_client import LLMClient
+from src.app.shared.profile import internet_volume
 from src.app.shared.guard import (
     GuardError, check_subscriber, is_foreign_number, redact_numbers, require_bearer,
 )
@@ -18,6 +19,8 @@ from .intents import classify, mistaken_payment, wants_dispute, wants_refund
 from .phrasing import phrase
 from .repository import SubscriberRepository
 from .schemas import ChatRequest
+from .support_topics import (clarification, country_followup, explicit_intent,
+                             location_articles, reports_exhaustion, roaming_subject, tariff_advice)
 
 logger = logging.getLogger(__name__)
 _GREETING = re.compile(
@@ -38,7 +41,7 @@ _ROUTES = {
     'activate_service': 'activate_service', 'deactivate_service': 'deactivate_service',
     # Справка по связи и выбору тарифа — только по проверенной БЗ; никаких действий на стенде.
     'roaming': 'general', 'modem_settings': 'general',
-    'no_signal': 'general', 'change_tariff': 'general',
+    'no_signal': 'general', 'change_tariff': 'handoff',
 }
 
 
@@ -88,6 +91,8 @@ def _operator_handoff(profile: dict, question: str, intent: str | None, *,
         reason = 'Запрос на возврат денег требует проверки оператором.'
     elif dispute:
         reason = 'Абонент оспаривает списание; нужна проверка оператора.'
+    elif intent == 'change_tariff':
+        reason = 'Абонент хочет сменить тариф. Для смены тарифа нужен оператор.'
     else:
         reason = 'Вопрос по услугам Мотива требует проверки оператором.'
     summary = f'{reason} Вопрос абонента: {question[:1500]}'
@@ -102,6 +107,7 @@ def _articles(kb: dict) -> list[dict]:
         return []
     return [
         {'title': (item.get('title') if isinstance(item.get('title'), str) else '')[:300],
+         'section': (item.get('section') if isinstance(item.get('section'), str) else '')[:300],
          'text': item['text'][:4000]}
         for item in results[:5] if isinstance(item, dict) and isinstance(item.get('text'), str)
     ]
@@ -194,34 +200,41 @@ class ChatService:
                                'абоненту предложена проверка APN.')
             return
 
-        route, classified_intent = local, None
-        if self.model.available:
+        country = country_followup(message, history)
+        classified_intent = explicit_intent(message, local, country)
+        route = _ROUTES.get(classified_intent, local)
+        result = None
+        if self.model.available and classified_intent is None:
             try:
                 result = await self.classifier.classify(message, history)
             except Exception:  # при сбое классификатора сохраняем правила и безопасный fallback
                 logger.warning('Классификатор недоступен; используем резервные правила.')
-            else:
-                if result['topic'] == 'off_topic':
-                    yield {'type': 'message', 'text': 'Я помогаю с услугами Мотива. '
-                                                       'Могу подсказать по связи, тарифу или списаниям.'}
-                    return
-                if result['topic'] == 'unclear':
-                    yield _clarify()
-                    return
+        if classified_intent is None:
+            topic = result['topic'] if result else None
+            if topic == 'off_topic' or (not result and local == 'general' and _OFF_TOPIC.search(message)):
+                yield {'type': 'message', 'text': 'Я помогаю с услугами Мотива. '
+                                                   'Могу подсказать по связи, тарифу или списаниям.'}
+                return
+            if topic == 'unclear' or (not result and local == 'general' and _NAME.fullmatch(message)
+                                      and message.rstrip('.!?').casefold() not in _DOMAIN_WORDS):
+                yield _clarify()
+                return
+            if result:
                 classified_intent = result['intent']
                 route = _ROUTES.get(classified_intent, 'handoff')
-        elif local == 'general' and _OFF_TOPIC.search(message):
-            yield {'type': 'message', 'text': 'Я помогаю с услугами Мотива. '
-                                               'Могу подсказать по связи, тарифу или списаниям.'}
-            return
-        elif (local == 'general' and _NAME.fullmatch(message)
-              and message.rstrip('.!?').casefold() not in _DOMAIN_WORDS):
-            yield _clarify()
-            return
 
+        if classified_intent == 'change_tariff' and tariff_advice(message):
+            route = 'general'
+        detail = clarification(classified_intent, message)
+        if detail:
+            yield detail
+            return
         if route == 'handoff':
             yield {'type': 'status', 'label': 'Готовлю обращение оператору…'}
-            yield _operator_handoff(await get_profile(), message, classified_intent)
+            subscriber = await get_profile()
+            if classified_intent == 'change_tariff':
+                yield {'type': 'message', 'text': 'Смену тарифа оформляет оператор. Передаю ему ваш запрос.'}
+            yield _operator_handoff(subscriber, message, classified_intent)
             return
         if route == 'internet':
             yield {'type': 'status', 'label': 'Проверяю причины по регламенту…'}
@@ -233,7 +246,13 @@ class ChatService:
             return
         if route == 'account':
             yield {'type': 'status', 'label': 'Проверяю тариф, баланс и остатки…'}
-            yield tariff_card(await get_profile())
+            subscriber = await get_profile()
+            if (classified_intent == 'data_limit' and reports_exhaustion(message)
+                    and not re.search(r'минут|смс|sms', message, re.I)
+                    and internet_volume(subscriber) == 0):
+                yield self._diagnose(subscriber).event()
+            else:
+                yield tariff_card(subscriber)
             return
         if route in ('activate_service', 'deactivate_service'):
             yield {'type': 'status', 'label': 'Проверяю доступные услуги…'}
@@ -249,20 +268,25 @@ class ChatService:
         if classified_intent == 'roaming' and 'роуминг' not in message.casefold():
             query = f'роуминг {message}'
         elif classified_intent == 'modem_settings' and 'apn' not in message.casefold():
-            query = f'настройки APN модема {message}'
+            subject = 'режим модема раздача интернета' if 'раздач' in message.casefold() else 'настройки APN модема'
+            query = f'{subject} {message}'
         elif classified_intent == 'no_signal':
             query = f'нет сотовой связи {message}'
         elif classified_intent == 'change_tariff':
             query = f'тарифы {message}'
+        if country:
+            query = f'{query} {roaming_subject(history)}'.strip()
         articles = _articles(await self.repository.kb_search(query))
-        fallback = _handoff(message, ['профиль', 'база знаний'], intent=classified_intent,
+        if country:
+            articles = location_articles(articles, country)
+        fallback = _handoff(query if country else message, ['профиль', 'база знаний'], intent=classified_intent,
                             summary='Не удалось подготовить проверенный ответ по базе знаний.')
         if not articles or not self.model.available:
             yield fallback
             return
         yield {'type': 'status', 'label': 'Готовлю и проверяю ответ…'}
         try:
-            answer = await phrase(self.model, articles, message)
+            answer = await phrase(self.model, articles, query)
         except Exception:
             logger.warning('Не удалось получить проверенный ответ модели; передаём вопрос оператору.')
             yield fallback

@@ -12,6 +12,7 @@ from statistics import median
 from time import perf_counter
 
 from src.app.config import get_settings
+from src.app.features.chat.support_topics import is_topic_clarification
 from src.app.features.chat.classifier import CLASSIFY_PROMPT, INTENTS, IntentClassifier, parse_classification
 from src.app.features.chat.schemas import ChatRequest
 from src.app.features.chat.service import ChatService, _clarify
@@ -237,7 +238,7 @@ async def replay_route(message: str, history: list[dict], prediction: dict) -> s
     if not events:
         return 'error'
     event = events[-1]
-    if event == _clarify():
+    if event == _clarify() or is_topic_clarification(event):
         return 'clarify'
     return {'handoff': 'handoff', 'message': 'self', 'card': 'self'}.get(event.get('type'), 'error')
 

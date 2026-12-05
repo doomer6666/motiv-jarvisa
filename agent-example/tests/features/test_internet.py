@@ -169,7 +169,7 @@ def test_regional_restriction_does_not_invent_timing_or_link(profiles):
     profile = profiles['9000000001']
     result = diagnose_internet(profile)
     assert 'Срок снятия ограничений неизвестен' in result.text
-    assert not any(button['kind'] == 'link' for button in result.buttons)
+    assert result.buttons[0]['url'] == 'https://whitelist.motivtelecom.ru/'
     result = diagnose_internet(profile, whitelist_url='https://official.example/list')
     assert result.buttons[0] == {'kind': 'link', 'label': 'Разрешённые сервисы',
                                   'url': 'https://official.example/list'}
@@ -217,9 +217,19 @@ def test_exhausted_package_reports_only_known_valid_charge_date(profiles):
     profile = profiles['9000000004']
     result = diagnose_internet(profile)
     assert result.facts['charge_date'] == '17.12.2026'
-    assert 'Следующее списание по тарифу: 17.12.2026' in result.text
+    assert 'до обновления пакета (плановая дата списания — 17.12.2026)' in result.text
     del profile['billing']['tariff']['tariffPlan']['nextChargeDate']
     profile['roaming']['charge_date'] = 'not-a-date'
     result = diagnose_internet(profile)
     assert 'charge_date' not in result.facts
     assert 'Дата следующего списания неизвестна' in result.text
+
+
+@pytest.mark.parametrize('allowed', [True, False])
+def test_accessible_internet_instructions_match_button(profiles, allowed):
+    profile = profiles['9000000007']
+    profile['available_services'][3]['can_deactivate'] = allowed
+    result = diagnose_internet(profile)
+    assert ('по кнопке ниже' in result.text) == allowed
+    actions = [b for b in result.buttons if b['kind'] == 'service']
+    assert [b['action'] for b in actions] == (['deactivate'] if allowed else [])

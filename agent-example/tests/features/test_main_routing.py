@@ -116,7 +116,7 @@ def test_refund_request_is_never_handled_as_ordinary_charges(profiles, message):
     ('no_signal', '9000000008', 'handoff', 'Не удалось подготовить проверенный ответ'),
     ('payment_not_received', '9000000008', 'handoff', 'требует проверки оператором'),
     ('block_or_unblock_number', '9000000008', 'handoff', 'требует проверки оператором'),
-    ('change_tariff', '9000000008', 'handoff', 'Не удалось подготовить проверенный ответ'),
+    ('change_tariff', '9000000008', 'handoff', 'Для смены тарифа нужен оператор'),
 ])
 def test_model_intents_are_connected_to_existing_features(profiles, intent, msisdn, event_type, expected):
     result = {'topic': 'on_topic', 'intent': intent, 'confidence': 0.9}
@@ -158,13 +158,13 @@ def test_mixed_off_topic_and_charges_uses_charge_feature(profiles):
     repo.profile.assert_awaited_once()
 
 
-def test_contextual_roaming_question_is_passed_with_history(profiles):
+def test_contextual_roaming_question_searches_country_with_history(profiles):
     result = {'topic': 'on_topic', 'intent': 'roaming', 'confidence': 0.95}
     service, repo, _, classifier = setup_service(profiles['9000000008'], result)
     history = [{'role': 'user', 'content': 'Как у Мотива работает роуминг?'},
                {'role': 'assistant', 'content': 'Уточните страну.'}]
     events = collect(service, 'А в Турции?', history)
-    classifier.classify.assert_awaited_once_with('А в Турции?', history)
+    classifier.classify.assert_not_awaited()
     repo.kb_search.assert_awaited_once_with('роуминг А в Турции?')
     assert events[-1]['type'] == 'handoff'  # нет статьи в моковой базе знаний
 
@@ -267,11 +267,14 @@ def test_signal_and_tariff_questions_use_verified_kb_only(profiles, intent, mess
     assert events[-1] == {'type': 'message', 'text': fact}
     repo.profile.assert_awaited_once()
     repo.kb_search.assert_awaited_once_with(prefix + message)
-    classifier.classify.assert_awaited_once()
+    if intent == 'change_tariff':
+        classifier.classify.assert_not_awaited()
+    else:
+        classifier.classify.assert_awaited_once()
     model.complete_json.assert_awaited_once()
 
 
-@pytest.mark.parametrize('intent', ['no_signal', 'change_tariff'])
+@pytest.mark.parametrize('intent', ['no_signal', 'modem_settings'])
 def test_signal_and_tariff_fallback_to_handoff_when_no_article(profiles, intent):
     classification = {'topic': 'on_topic', 'intent': intent, 'confidence': 0.9}
     service, repo, model, _ = setup_service(profiles['9000000008'], classification)
@@ -289,3 +292,99 @@ def test_thanks_without_history_clarifies_but_thanks_after_dialog_is_resolved(pr
     assert collect(service, 'Интернет заработал')[-1]['text'] == 'Рад, что смог помочь!'
     repo.profile.assert_not_awaited()
     classifier.classify.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('message', 'fragment'), [
+    ('Нет связи', 'Что показывает телефон'),
+    ('Роуминг', 'В какой стране'),
+    ('Настройки и режим модема', 'раздачу с телефона'),
+])
+def test_short_topics_ask_specific_question_despite_wrong_scope(profiles, message, fragment):
+    service, repo, _, _ = setup_service(profiles['9000000008'], {'topic': 'off_topic'})
+    event = collect(service, message)[-1]
+    assert event['type'] == 'message' and fragment in event['text']
+    repo.profile.assert_not_awaited()
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_tariff_execution_has_one_handoff_even_with_article(profiles, configured):
+    service, repo, _, _ = setup_service(
+        profiles['9000000008'], {'topic': 'on_topic', 'intent': 'get_tariff'},
+        model_available=configured, kb={'results': [{'title': 'Тарифы', 'text': 'Описание тарифа.'}]})
+    events = collect(service, 'Хочу сменить тариф')
+    assert [e['type'] for e in events].count('handoff') == 1
+    assert 'Смену тарифа оформляет оператор' in events[-2]['text']
+    assert events[-1]['intent'] == 'change_tariff'
+    assert events[-1]['question'] == 'Хочу сменить тариф'
+    assert 'сменить тариф' in events[-1]['summary']
+    repo.kb_search.assert_not_awaited()
+
+
+def test_mixed_charge_question_survives_wrong_topic(profiles):
+    service, repo, _, _ = setup_service(profiles['9000000011'], {'topic': 'off_topic'})
+    event = collect(service, 'Какая завтра погода и почему у меня списали деньги?')[-1]
+    assert event['type'] == 'card' and 'Списания по платным услугам' in event['title']
+    repo.kb_search.assert_not_awaited()
+
+
+@pytest.mark.parametrize(('number', 'event_type', 'expected'), [
+    ('9000000004', 'message', 'Пакет интернета исчерпан'),
+    ('9000000003', 'message', 'Абонентская плата не списана'),
+    ('9000000010', 'message', 'период охлаждения'),
+    ('9000000008', 'card', 'Тариф, баланс и остатки'),
+])
+def test_exhaustion_reads_profile_and_obeys_priority(profiles, number, event_type, expected):
+    service, _, _, _ = setup_service(profiles[number], {'topic': 'unclear'})
+    event = collect(service, 'Исчерпан пакет')[-1]
+    assert event['type'] == event_type and expected in (event.get('text') or event['title'])
+
+
+def test_scoped_roaming_followup_uses_country_and_prior_service(profiles):
+    fact = 'Условия интернета в Турции зависят от тарифа.'
+    kb = {'results': [
+        {'section': 'Грузия', 'text': 'Условия для другой страны.'},
+        {'section': 'Турция', 'text': fact},
+    ]}
+    service, repo, model, _ = setup_service(profiles['9000000008'], {'topic': 'off_topic'}, kb=kb)
+    history = [{'role': 'user', 'content': 'Сколько стоит интернет в роуминге в Грузии?'}]
+
+    async def phrasing(messages, validate, *, max_tokens):
+        payload = json.loads(messages[-1]['content'])
+        assert 'интернет' in payload['question'] and 'Турции' in payload['question']
+        assert [f['section'] for f in payload['facts']] == ['Турция']
+        return validate({'text': fact})
+
+    model.complete_json.side_effect = phrasing
+    assert collect(service, 'А в Турции?', history)[-1]['text'] == fact
+    assert 'Грузии' not in repo.kb_search.await_args.args[0]
+    repo.kb_search.return_value = {'results': kb['results'][:1]}
+    event = collect(service, 'А в Турции?', history)[-1]
+    assert event['type'] == 'handoff' and 'Турции' in event['question']
+    model.complete_json.assert_awaited_once()
+
+
+@pytest.mark.parametrize(('entry', 'selection', 'keyword'), [
+    ('Нет связи', 0, 'нет сотовой связи'),
+    ('Нет связи', 1, 'нет сотовой связи'),
+    ('Настройки и режим модема', 0, 'раздача интернета'),
+    ('Настройки и режим модема', 1, 'APN модема'),
+])
+def test_clarification_buttons_continue_to_relevant_search(profiles, entry, selection, keyword):
+    service, repo, _, _ = setup_service(profiles['9000000008'], model_available=False)
+    prompt = collect(service, entry)[-1]
+    message = prompt['buttons'][selection]['text']
+    history = [{'role': 'user', 'content': entry}, {'role': 'assistant', 'content': prompt['text']}]
+    assert collect(service, message, history)[-1]['type'] == 'handoff'  # справки в фиктивной БЗ нет
+    assert keyword in repo.kb_search.await_args.args[0]
+
+
+def test_country_answer_after_roaming_prompt_and_switch_of_topic(profiles):
+    service, repo, _, _ = setup_service(profiles['9000000008'], model_available=False)
+    prompt = collect(service, 'Роуминг')[-1]
+    history = [{'role': 'user', 'content': 'Роуминг'}, {'role': 'assistant', 'content': prompt['text']}]
+    event = collect(service, 'турция', history)[-1]
+    assert event['intent'] == 'roaming'
+    repo.kb_search.assert_awaited_once_with('роуминг турция')
+    event = collect(service, 'Какая в Турции погода?', history)[-1]
+    assert event['type'] == 'message' and 'помогаю с услугами' in event['text']
+    repo.kb_search.assert_awaited_once()

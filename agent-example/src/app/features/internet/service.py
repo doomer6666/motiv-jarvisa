@@ -29,7 +29,7 @@ def diagnose_internet(profile: dict, *, verification_url: str | None = None,
     checked.append('региональные ограничения')
     if restriction:
         buttons = []
-        url = valid_verification_url(whitelist_url)
+        url = valid_verification_url(whitelist_url or 'https://whitelist.motivtelecom.ru/')
         if url:
             buttons.append({'kind': 'link', 'label': 'Разрешённые сервисы', 'url': url})
         buttons.append(operator_button())
@@ -53,10 +53,11 @@ def diagnose_internet(profile: dict, *, verification_url: str | None = None,
         if url:
             buttons.append({'kind': 'link', 'label': 'Пройти проверку', 'url': url})
         buttons.append(operator_button())
+        instruction = ('Нажмите «Пройти проверку» и самостоятельно пройдите капчу.'
+                       if url else 'Ссылка для проверки сейчас недоступна. Оператор подскажет, как её пройти.')
         return Diagnosis(
             'sim_cooling', {'service_ids': sorted(cooling_ids)},
-            'На SIM действует период охлаждения, поэтому интернет ограничен. '
-            'Для снятия ограничения требуется проверка. При необходимости оператор подскажет, как её пройти.',
+            'На SIM действует период охлаждения, поэтому интернет ограничен. ' + instruction,
             buttons, checked.copy(),
         )
 
@@ -91,14 +92,16 @@ def diagnose_internet(profile: dict, *, verification_url: str | None = None,
         ) if button is not None]
         buttons.append(operator_button())
         facts = {'internet_gb': volume}
-        text = ('Пакет интернета исчерпан: осталось 0 ГБ. Скорость снижена до обновления пакета. '
-                'Если доступно, можно подключить дополнительный пакет или досрочно перезагрузить тариф.')
+        text = 'Пакет интернета исчерпан: осталось 0 ГБ. Скорость снижена до обновления пакета'
         charge_date = charge_date_of(profile)
         if charge_date:
             facts['charge_date'] = charge_date
-            text += f' Следующее списание по тарифу: {charge_date}.'
+            text += f' (плановая дата списания — {charge_date}).'
         else:
-            text += ' Дата следующего списания неизвестна.'
+            text += '. Дата следующего списания неизвестна.'
+        options = [b['label'] for b in buttons if b['kind'] == 'service']
+        if options:
+            text += ' Доступные действия: ' + ', '.join(options) + '.'
         package = available_service(profile, 1740, 'activate')
         price = number(package.get('price_rub')) if package else None
         if price is not None and price >= 0:
@@ -132,10 +135,11 @@ def diagnose_internet(profile: dict, *, verification_url: str | None = None,
     if 2027 in active_ids:
         button = service_button(profile, 2027, 'deactivate', 'Доступный интернет')
         buttons = ([button] if button else []) + [operator_button()]
+        instruction = ('Можете отключить услугу по кнопке ниже. Код из SMS вводите сами.'
+                       if button else 'Отключение через приложение недоступно. Помочь может оператор.')
         return Diagnosis(
             'accessible_internet', {'service_id': 2027},
-            'Подключена услуга «Доступный интернет»: работают только Госуслуги и ВКонтакте. '
-            'Если отключение доступно, можно отключить её и проверить соединение снова.',
+            'Подключена услуга «Доступный интернет»: работают только Госуслуги и ВКонтакте. ' + instruction,
             buttons, checked.copy(),
         )
 

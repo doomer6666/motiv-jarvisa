@@ -47,7 +47,7 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
         raise AssertionError('Офлайн-репозиторий и мок не должны вызывать сеть')
 
     monkeypatch.setattr(httpx.AsyncClient, 'request', unexpected_request)
-    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 0
+    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 1  # прежняя разметка ниже порога маршрутизации
     assert len(classifier.calls) == len(rows)
     out = capsys.readouterr().out
     assert 'Intent Macro-F1: 1.000' in out and 'Topic accuracy: 1.000' in out
@@ -57,7 +57,8 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
     # человеку, off-topic остаётся в чате, непроверенные платежи — оператору.
     assert 'm022: маршрут handoff → self' in out
     assert 'm103: маршрут clarify → handoff' in out
-    assert 'Routing accuracy (офлайн): 0.926 (163/176)' in out
+    assert 'm044: маршрут self → handoff' in out  # смена тарифа теперь требует оператора
+    assert 'Routing accuracy (офлайн): 0.886 (156/176)' in out
     assert all('+7 (900) 000-00-01' not in message for message, _ in classifier.calls)
     assert '[номер телефона]' in next(message for message, _ in classifier.calls if '[номер телефона]' in message)
     assert len(checkpoint.read_text().splitlines()) == len(rows)
@@ -66,7 +67,7 @@ def test_labeled_evaluation_reports_routes_latency_confusion_and_resume(tmp_path
     with checkpoint.open('a', encoding='utf-8') as file:
         file.write('{"signature":')
     classifier.calls.clear()
-    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 0
+    assert asyncio.run(evaluate(checkpoint, classifier, rows)) == 1  # прежняя разметка ниже порога маршрутизации
     assert not classifier.calls
     assert checkpoint.read_text().endswith('\n')
 
