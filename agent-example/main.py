@@ -1,150 +1,181 @@
-"""Пример бэкенда агента: показывает протокол «приложение ↔ агент ↔ стенд». Кейс НЕ решает.
+"""Chat routing and SSE transport for the MOTIV agent."""
 
-    POST /chat  {message, history}  Authorization: Bearer <токен абонента>  →  SSE-поток событий
-    POST /chat/proactive            (необязательно) подсказка на главном экране
-
-Замените handle() своей логикой: классификатор намерений, правила диагностики, LLM и т. д.
-Токен абонента пробрасывается на стенд как есть — агент видит только этого абонента.
-Модель — ваша: любая с OpenAI-совместимым интерфейсом (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL в .env).
-"""
 import json
+import logging
 import os
-from pathlib import Path
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 import httpx
-from fastapi import FastAPI, Header
+from fastapi import FastAPI, Header, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+import guard
+import llm
+
 
 STAND_URL = os.getenv("STAND_URL", "http://localhost:8080").rstrip("/")
-# Модель — ваша, любая с OpenAI-совместимым интерфейсом (организаторы модель не выдают).
-# Меняется тремя переменными в .env: адрес API (…/v1), ключ и имя модели.
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").rstrip("/")
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "")
+_LOG = logging.getLogger("uvicorn.error")
+_GREETING = re.compile(
+    r"(?:здравствуйте|привет|добрый день|специалист|помогите(?:,? пожалуйста)?)[.!?\s]*",
+    re.IGNORECASE,
+)
+_MISTAKEN_PAYMENT = re.compile(r"(?:верните|вернуть|возврат) ошибочн(?:ый|ого) плат[её]ж(?:а)?[.!?\s]*", re.IGNORECASE)
 
-app = FastAPI(title="Пример агента")
+app = FastAPI(title="Агент поддержки Мотива")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 class ChatIn(BaseModel):
     message: str
-    history: list[dict] = []
+    history: list[dict] = Field(default_factory=list)
 
 
-def sse(ev: dict) -> str:
-    return f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+# Intent handlers register here. They receive the masked message and a
+# guarded stand reader already bound to the current subscriber's session.
+StandReader = Callable[..., Awaitable[dict]]
+RuleHandler = Callable[[ChatIn, StandReader], Awaitable[dict | None]]
+RULE_HANDLERS: dict[str, RuleHandler] = {}
 
 
-async def stand(method: str, path: str, token: str, **kw) -> dict:
-    async with httpx.AsyncClient(base_url=STAND_URL, timeout=15) as c:
-        r = await c.request(method, path, headers={"Authorization": token}, **kw)
-        r.raise_for_status()
-        return r.json()
+def sse(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-INTENT_PROMPT = Path(__file__).with_name("intent_prompt.txt").read_text(encoding="utf-8")
-
-
-async def classify_intent(msg: ChatIn):
-    raw = (
-        await llm([
-            {"role": "system", "content": INTENT_PROMPT},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {"history": msg.history[-4:], "message": msg.message},
-                    ensure_ascii=False,
-                ),
-            },
-        ])
-    ).strip()
-
-    if raw.startswith("```") and raw.endswith("```"):
-        raw = "\n".join(raw.splitlines()[1:-1])
-
-    fallback = {"scope": "unclear", "intent_id": 0}
-    try:
-        result = json.loads(raw)
-    except ValueError:
-        return fallback
-
-    if not isinstance(result, dict):
-        return fallback
-
-    scope = result.get("scope")
-    intent_id = result.get("intent_id")
-    if (
-        scope not in ("motiv", "unclear", "off_topic")
-        or type(intent_id) is not int
-        or not 0 <= intent_id <= 15
-        or (scope != "motiv" and intent_id != 0)
-    ):
-        return fallback
-
-    return {"scope": scope, "intent_id": intent_id}
-
-
-async def handle(msg: ChatIn, token: str):
-    """Асинхронный генератор событий. Здесь будет ваш агент."""
-    yield {"type": "status", "label": "Определяю тему обращения…"}
-    intent = await classify_intent(msg)
-    print(
-        f"scope={intent['scope']} intent_id={intent['intent_id']}",
-        flush=True,
+def stream_response(events: AsyncIterator[str]) -> StreamingResponse:
+    return StreamingResponse(
+        events,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
-    yield {"type": "status", "label": "Получаю данные абонента…"}
-    profile = await stand("GET", "/profile", token)
-    yield {"type": "status", "label": "Ищу в базе знаний…"}
-    kb = await stand("GET", "/kb/search", token, params={"q": msg.message, "limit": 1})
-    top = kb["results"][0] if kb["results"] else None
-    yield {"type": "status", "label": "Формулирую ответ…"}
-    answer = await llm([
-        {"role": "system", "content": "Ты ассистент поддержки оператора Мотив. Отвечай кратко, по-русски, "
-                                      "только по тексту статьи."},
-        {"role": "user", "content": f"Статья: {top['text'] if top else 'нет'}\n\nВопрос абонента: {msg.message}"},
-    ])
-    # ВНИМАНИЕ: модель иногда отвечает чушью (китайский текст, обрыв, зацикливание, чужие цифры…).
-    # Здесь ответ показывается как есть — проверить его и не пропустить мусор к абоненту — ваша задача.
-    yield {"type": "message", "text": (
-        f"Это пример агента. Абонент: **{profile['owner']['full_name']}**. "
-        f"Статья: «{top['title'] if top else 'не найдена'}».\n\n{answer}")}
 
 
-async def llm(messages: list[dict]) -> str:
-    """Вызов вашей модели (OpenAI-совместимый /chat/completions). Замените, если у модели другой API."""
-    if not LLM_BASE_URL or not LLM_MODEL:
-        raise RuntimeError("Модель не настроена: задайте LLM_BASE_URL, LLM_API_KEY и LLM_MODEL в .env")
-    headers = {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
-    try:
-        async with httpx.AsyncClient(base_url=LLM_BASE_URL, timeout=120) as c:
-            r = await c.post("/chat/completions", headers=headers,
-                             json={"model": LLM_MODEL, "messages": messages, "temperature": 0.2})
-            r.raise_for_status()
-            return r.json()["choices"][0]["message"]["content"] or ""
-    except httpx.HTTPStatusError as e:
-        raise RuntimeError(f"Модель ответила ошибкой {e.response.status_code}: {e.response.text[:200]}") from e
-    except httpx.HTTPError as e:
-        raise RuntimeError(f"Не удалось обратиться к модели ({LLM_BASE_URL}): {e}") from e
+async def stand(method: str, path: str, token: str, *, params: dict | None = None) -> dict:
+    guard.check_stand_call(method, path, params)
+    auth = guard.require_bearer(token)
+    async with httpx.AsyncClient(base_url=STAND_URL, timeout=15) as client:
+        response = await client.request(method, path, params=params, headers={"Authorization": auth})
+        response.raise_for_status()
+        return response.json()
+
+
+def clarify() -> dict:
+    return {
+        "type": "message",
+        "text": "Чем помочь?",
+        "buttons": [
+            {"kind": "reply", "label": "Интернет", "text": "Не работает интернет"},
+            {"kind": "reply", "label": "Баланс", "text": "Проверить баланс"},
+            {"kind": "reply", "label": "Списания", "text": "Почему списали деньги?"},
+        ],
+    }
+
+
+async def handle(msg: ChatIn, token: str | None) -> AsyncIterator[dict]:
+    auth = guard.require_bearer(token)
+    guard.check_subscriber(msg.message, auth)
+    yield {"type": "status", "label": "Разбираю ваш запрос…"}
+
+    text = guard.redact_numbers(msg.message.strip())
+    history = [
+        {"role": item["role"], "content": guard.redact_numbers(item["content"])}
+        for item in msg.history
+        if item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str)
+    ]
+    mistaken_payment = bool(_MISTAKEN_PAYMENT.fullmatch(text))
+    if not text or _GREETING.fullmatch(text):
+        classification = {"topic": "unclear", "intent": None}
+    elif mistaken_payment:
+        classification = {"topic": "on_topic", "intent": None}
+    else:
+        classification = await llm.classify(text, history)
+
+    if classification["topic"] == "off_topic":
+        yield {
+            "type": "message",
+            "text": "Я помогаю с услугами Мотива. Могу подсказать по связи, тарифу или списаниям.",
+        }
+        return
+    if classification["topic"] == "unclear":
+        yield clarify()
+        return
+
+    intent = classification["intent"]
+    async def reader(method: str, path: str, *, params: dict | None = None) -> dict:
+        return await stand(method, path, auth, params=params)
+
+    rule = RULE_HANDLERS.get(intent) if intent else None
+    if rule:
+        yield {"type": "status", "label": "Проверяю данные по обращению…"}
+        event = await rule(ChatIn(message=text, history=history), reader)
+        if event is not None:
+            yield event
+            return
+
+    yield {"type": "status", "label": "Готовлю обращение оператору…"}
+    profile = await reader("GET", "/profile")
+    owner = profile.get("owner") or {}
+    region = owner.get("region")
+    if isinstance(region, dict):
+        region = region.get("name")
+    reason = (
+        "Возврат ошибочного платежа требует проверки оператором."
+        if mistaken_payment else "Вопрос по услугам Мотива требует проверки оператором."
+    )
+    summary = f"{reason} Вопрос абонента: {text}"
+    if region:
+        summary += f" Регион: {region}."
+    yield {
+        "type": "handoff",
+        "summary": summary,
+        "question": text,
+        "checked": ["Профиль абонента"],
+        "intent": intent,
+    }
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, error: RequestValidationError):
+    if request.url.path != "/chat":
+        return await request_validation_exception_handler(request, error)
+
+    async def events():
+        yield sse({"type": "error", "text": "Проверьте формат сообщения и повторите отправку."})
+
+    return stream_response(events())
 
 
 @app.post("/chat")
-async def chat(body: ChatIn, authorization: str = Header(...)):
-    async def stream():
+async def chat(body: ChatIn, authorization: str | None = Header(default=None)):
+    async def events():
         try:
-            async for ev in handle(body, authorization):
-                yield sse(ev)
-        except httpx.HTTPStatusError as e:   # ошибка стенда (ошибки модели приходят как RuntimeError из llm())
-            yield sse({"type": "error", "text": f"Стенд ответил ошибкой: {e.response.text[:200]}"})
-        except Exception as e:  # noqa: BLE001
-            yield sse({"type": "error", "text": f"Ошибка агента: {e}"})
-    return StreamingResponse(stream(), media_type="text/event-stream")
+            async for event in handle(body, authorization):
+                yield sse(event)
+            return
+        except (guard.GuardError, llm.LLMError) as exc:
+            text = str(exc)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 403):
+                text = "Сессия абонента недоступна. Войдите в приложение снова."
+            else:
+                text = "Стенд временно недоступен. Попробуйте ещё раз."
+        except httpx.RequestError:
+            text = "Не удалось связаться со стендом. Попробуйте ещё раз."
+        except Exception as exc:
+            _LOG.error("chat failed: %s", type(exc).__name__)
+            text = "Не удалось обработать сообщение. Попробуйте ещё раз."
+        yield sse({"type": "error", "text": text})
+
+    return stream_response(events())
 
 
 @app.post("/chat/proactive")
 async def proactive(authorization: str = Header(...)):
-    return None   # верните {"title", "text", "message", "button"}, чтобы показать плашку на главной
+    return None
 
 
 @app.get("/health")
